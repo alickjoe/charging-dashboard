@@ -1,9 +1,13 @@
 """Pydantic schemas for LLM configuration and queries."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+Provider = Literal["openai_compatible", "genaihub"]
+GenaihubEnvKey = Literal["qa", "prd"]
+AuthMode = Literal["ropc", "device_browser"]
 
 
 class LLMConfigResponse(BaseModel):
@@ -17,16 +21,39 @@ class LLMConfigResponse(BaseModel):
     is_default: bool
     created_at: str
     updated_at: str
+    provider: str = "openai_compatible"
+    genaihub_env: Optional[str] = None
+    auth_mode: Optional[str] = None
+    aad_username: Optional[str] = None
+    has_totp_secret: bool = False
 
 
 class LLMConfigCreate(BaseModel):
     name: str
-    api_base: str
-    api_key: str
+    api_base: str = ""
+    api_key: str = ""
     model: str = "gpt-4o"
     temperature: float = Field(default=0.1, ge=0, le=2)
     max_tokens: int = Field(default=4096, ge=1, le=32768)
     is_default: bool = False
+    provider: Provider = "openai_compatible"
+    genaihub_env: Optional[GenaihubEnvKey] = None
+    auth_mode: Optional[AuthMode] = None
+    aad_username: Optional[str] = None
+    aad_password: Optional[str] = None
+    aad_totp_secret: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _check_provider_fields(self):
+        if self.provider == "genaihub":
+            missing = [f for f in ("genaihub_env", "auth_mode", "aad_username", "aad_password")
+                       if not getattr(self, f)]
+            if missing:
+                raise ValueError(f"GenAI Hub 配置缺少字段: {', '.join(missing)}")
+        else:
+            if not self.api_base or not self.api_key:
+                raise ValueError("OpenAI 兼容配置需要填写 api_base 和 api_key")
+        return self
 
 
 class LLMConfigUpdate(BaseModel):
@@ -37,6 +64,45 @@ class LLMConfigUpdate(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=32768)
     is_default: Optional[bool] = None
+    provider: Optional[Provider] = None
+    genaihub_env: Optional[GenaihubEnvKey] = None
+    auth_mode: Optional[AuthMode] = None
+    aad_username: Optional[str] = None
+    aad_password: Optional[str] = None
+    aad_totp_secret: Optional[str] = None
+    clear_totp_secret: bool = False
+
+
+class GenaihubLoginRequest(BaseModel):
+    env: GenaihubEnvKey
+    auth_mode: AuthMode
+    username: str = ""
+    password: str = ""
+    totp_secret: str = ""
+    # Fill blank credentials from this saved config (edit form leaves them empty).
+    config_id: Optional[int] = None
+
+
+class GenaihubModel(BaseModel):
+    name: str
+    onprem: bool = False
+    supports_tools: bool = True
+    max_output_tokens: Optional[int] = None
+
+
+class GenaihubLoginResponse(BaseModel):
+    account: str
+    expires_at: float
+    models: list[GenaihubModel] = []
+    models_error: Optional[str] = None
+
+
+class GenaihubStatusResponse(BaseModel):
+    logged_in: bool
+    account: str = ""
+    expires_at: Optional[float] = None
+    last_error_code: Optional[str] = None
+    last_error_message: Optional[str] = None
 
 
 class AIQuerySettingsUpdate(BaseModel):

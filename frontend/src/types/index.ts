@@ -129,6 +129,10 @@ export interface ChartDataResponse {
   }[];
 }
 
+export type LLMProvider = 'openai_compatible' | 'genaihub';
+export type GenaihubEnvKey = 'qa' | 'prd';
+export type GenaihubAuthMode = 'ropc' | 'device_browser';
+
 export interface LLMConfig {
   id: number;
   name: string;
@@ -140,6 +144,11 @@ export interface LLMConfig {
   is_default: boolean;
   created_at: string;
   updated_at: string;
+  provider: LLMProvider;
+  genaihub_env: GenaihubEnvKey | null;
+  auth_mode: GenaihubAuthMode | null;
+  aad_username: string | null;
+  has_totp_secret: boolean;
 }
 
 export interface LLMConfigFormData {
@@ -150,6 +159,41 @@ export interface LLMConfigFormData {
   temperature: number;
   max_tokens: number;
   is_default: boolean;
+  provider?: LLMProvider;
+  genaihub_env?: GenaihubEnvKey;
+  auth_mode?: GenaihubAuthMode;
+  aad_username?: string;
+  aad_password?: string;
+  aad_totp_secret?: string;
+  clear_totp_secret?: boolean;
+}
+
+export interface GenaihubEnvironment {
+  key: GenaihubEnvKey;
+  label: string;
+  base_url: string;
+}
+
+export interface GenaihubModel {
+  name: string;
+  onprem: boolean;
+  supports_tools: boolean;
+  max_output_tokens: number | null;
+}
+
+export interface GenaihubLoginResult {
+  account: string;
+  expires_at: number;
+  models: GenaihubModel[];
+  models_error: string | null;
+}
+
+export interface GenaihubStatus {
+  logged_in: boolean;
+  account: string;
+  expires_at: number | null;
+  last_error_code: string | null;
+  last_error_message: string | null;
 }
 
 export interface ConnectionSchemaSelection {

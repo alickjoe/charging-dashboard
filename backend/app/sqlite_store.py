@@ -122,6 +122,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value      TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS aad_token_cache (
+    cache_key     TEXT PRIMARY KEY,
+    refresh_token TEXT NOT NULL,
+    account       TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -326,6 +333,13 @@ async def init_db() -> None:
                 "ALTER TABLE db_connections ADD COLUMN tunnel_port INTEGER NOT NULL DEFAULT 443",
                 "ALTER TABLE db_connections ADD COLUMN tunnel_auth_user TEXT",
                 "ALTER TABLE db_connections ADD COLUMN tunnel_auth_password TEXT",
+                # GenAI Hub provider (docs/specs/genaihub-integration.md)
+                "ALTER TABLE llm_configs ADD COLUMN provider TEXT NOT NULL DEFAULT 'openai_compatible'",
+                "ALTER TABLE llm_configs ADD COLUMN genaihub_env TEXT",
+                "ALTER TABLE llm_configs ADD COLUMN auth_mode TEXT",
+                "ALTER TABLE llm_configs ADD COLUMN aad_username TEXT",
+                "ALTER TABLE llm_configs ADD COLUMN aad_password TEXT",
+                "ALTER TABLE llm_configs ADD COLUMN aad_totp_secret TEXT",
             ):
                 try:
                     conn.execute(_stmt)
@@ -475,6 +489,10 @@ class ConnectionStore:
         return row
 
 
+# GenAI Hub credentials stored Fernet-encrypted alongside api_key.
+_LLM_SECRET_FIELDS = ("aad_password", "aad_totp_secret")
+
+
 class LLMConfigStore:
     """CRUD operations for llm_configs."""
 
@@ -520,7 +538,12 @@ class LLMConfigStore:
     @staticmethod
     async def create(data: dict) -> dict:
         data = {**data}
-        data["api_key"] = _encrypt(data["api_key"])
+        data["api_key"] = _encrypt(data.get("api_key") or "")
+        for field in _LLM_SECRET_FIELDS:
+            data[field] = _encrypt(data[field]) if data.get(field) else None
+        for field in ("provider", "genaihub_env", "auth_mode", "aad_username"):
+            data.setdefault(field, None)
+        data["provider"] = data["provider"] or "openai_compatible"
 
         def _do():
             conn = _get_conn()
@@ -529,8 +552,10 @@ class LLMConfigStore:
                     conn.execute("UPDATE llm_configs SET is_default = 0")
                 conn.execute(
                     """INSERT INTO llm_configs
-                       (name, api_base, api_key, model, temperature, max_tokens, is_default)
-                       VALUES (:name, :api_base, :api_key, :model, :temperature, :max_tokens, :is_default)""",
+                       (name, api_base, api_key, model, temperature, max_tokens, is_default,
+                        provider, genaihub_env, auth_mode, aad_username, aad_password, aad_totp_secret)
+                       VALUES (:name, :api_base, :api_key, :model, :temperature, :max_tokens, :is_default,
+                        :provider, :genaihub_env, :auth_mode, :aad_username, :aad_password, :aad_totp_secret)""",
                     data,
                 )
                 conn.commit()
@@ -561,6 +586,13 @@ class LLMConfigStore:
                     merged["api_key"] = _encrypt(data["api_key"])
                 else:
                     merged["api_key"] = existing["api_key"]
+                for field in _LLM_SECRET_FIELDS:
+                    if data.get(field):
+                        merged[field] = _encrypt(data[field])
+                    else:
+                        merged[field] = existing[field]
+                if data.get("clear_totp_secret"):
+                    merged["aad_totp_secret"] = None
 
                 if merged.get("is_default"):
                     conn.execute(
@@ -572,6 +604,9 @@ class LLMConfigStore:
                        name=:name, api_base=:api_base, api_key=:api_key,
                        model=:model, temperature=:temperature,
                        max_tokens=:max_tokens, is_default=:is_default,
+                       provider=:provider, genaihub_env=:genaihub_env, auth_mode=:auth_mode,
+                       aad_username=:aad_username, aad_password=:aad_password,
+                       aad_totp_secret=:aad_totp_secret,
                        updated_at=datetime('now')
                        WHERE id=:id""",
                     {**merged, "id": id},
@@ -599,9 +634,13 @@ class LLMConfigStore:
 
     @staticmethod
     def decrypt_api_key(row: dict) -> dict:
-        """Decrypt the api_key field."""
+        """Decrypt the api_key field and the GenAI Hub credentials."""
         if row and "api_key" in row:
             row["api_key"] = _decrypt(row["api_key"])
+        if row:
+            for field in _LLM_SECRET_FIELDS:
+                if row.get(field):
+                    row[field] = _decrypt(row[field])
         return row
 
     @staticmethod
@@ -610,6 +649,59 @@ class LLMConfigStore:
         if not key or len(key) < 8:
             return "***"
         return key[:3] + "..." + key[-4:]
+
+
+class AadTokenCacheStore:
+    """Encrypted refresh tokens for GenAI Hub, keyed by '{env}|{username}'."""
+
+    @staticmethod
+    async def get(cache_key: str) -> Optional[dict]:
+        def _do():
+            conn = _get_conn()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM aad_token_cache WHERE cache_key = ?", (cache_key,)
+                ).fetchone()
+                if not row:
+                    return None
+                data = dict(row)
+                data["refresh_token"] = _decrypt(data["refresh_token"])
+                return data
+            finally:
+                conn.close()
+        return await asyncio.to_thread(_do)
+
+    @staticmethod
+    async def put(cache_key: str, refresh_token: str, account: str = "") -> None:
+        enc = _encrypt(refresh_token)
+
+        def _do():
+            conn = _get_conn()
+            try:
+                conn.execute(
+                    """INSERT INTO aad_token_cache (cache_key, refresh_token, account, updated_at)
+                       VALUES (?, ?, ?, datetime('now'))
+                       ON CONFLICT(cache_key) DO UPDATE SET
+                         refresh_token=excluded.refresh_token,
+                         account=excluded.account,
+                         updated_at=excluded.updated_at""",
+                    (cache_key, enc, account),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        await asyncio.to_thread(_do)
+
+    @staticmethod
+    async def delete(cache_key: str) -> None:
+        def _do():
+            conn = _get_conn()
+            try:
+                conn.execute("DELETE FROM aad_token_cache WHERE cache_key = ?", (cache_key,))
+                conn.commit()
+            finally:
+                conn.close()
+        await asyncio.to_thread(_do)
 
 
 class AnnotationStore:

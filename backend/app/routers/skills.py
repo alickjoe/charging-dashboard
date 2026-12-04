@@ -13,6 +13,8 @@ from app.schemas.skill import (
     EnhancePromptResponse,
 )
 from app.sqlite_store import SkillStore, LLMConfigStore, ConversationStore
+from app.services.genaihub.errors import GenaihubAuthError
+from app.services.llm_client import client_verify, error_detail, send_chat
 
 logger = logging.getLogger(__name__)
 
@@ -120,39 +122,31 @@ async def enhance_prompt(body: EnhancePromptRequest):
         llm_row = rows[0]
 
     llm_row = LLMConfigStore.decrypt_api_key(llm_row)
-    api_base = llm_row["api_base"].rstrip("/")
-    api_key = llm_row["api_key"]
     model = llm_row["model"]
 
     lang_name = "Chinese" if body.language == "zh" else "English"
     system_prompt = ENHANCE_SYSTEM_PROMPT.format(language=lang_name)
 
     try:
-        async with httpx.AsyncClient(timeout=120, verify=False) as client:
-            resp = await client.post(
-                f"{api_base}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": "Enhance the following prompt:\n\n" + body.raw_prompt},
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 2048,
-                },
-            )
+        async with httpx.AsyncClient(timeout=120, verify=client_verify(llm_row)) as client:
+            resp = await send_chat(client, llm_row, {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": "Enhance the following prompt:\n\n" + body.raw_prompt},
+                ],
+                "temperature": 0.3,
+                "max_tokens": 2048,
+            })
 
         if resp.status_code != 200:
-            detail = resp.json().get("error", {}).get("message", resp.text)
-            raise HTTPException(status_code=502, detail=f"LLM API 调用失败: {detail}")
+            raise HTTPException(status_code=502, detail=f"LLM API 调用失败: {error_detail(llm_row, resp)}")
 
         content = resp.json()["choices"][0]["message"]["content"].strip()
         return EnhancePromptResponse(enhanced_prompt=content)
 
+    except GenaihubAuthError as e:
+        raise HTTPException(status_code=502, detail=f"GenAI Hub 认证失败 [{e.code}]: {e.message}")
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="LLM API 请求超时")
     except HTTPException:

@@ -8,6 +8,8 @@ import httpx
 
 from app.database import get_pool
 from app.services.db_explorer_service import list_schemas, list_tables, list_columns
+from app.services.genaihub.errors import GenaihubAuthError
+from app.services.llm_client import client_verify, error_detail, send_chat
 from app.services.sql_validator import validate_readonly_sql
 
 logger = logging.getLogger(__name__)
@@ -123,35 +125,26 @@ async def execute_nl_query(
     system_prompt = SYSTEM_PROMPT_TEMPLATE.format(schema_text=schema_text)
 
     # Step 3: Call LLM
-    api_base = llm_config["api_base"].rstrip("/")
-    api_key = llm_config["api_key"]
-    model = llm_config["model"]
-
     llm_start = time.monotonic()
 
-    async with httpx.AsyncClient(timeout=90, verify=False) as client:
-        resp = await client.post(
-            f"{api_base}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
+    try:
+        async with httpx.AsyncClient(timeout=90, verify=client_verify(llm_config)) as client:
+            resp = await send_chat(client, llm_config, {
+                "model": llm_config["model"],
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": question},
                 ],
                 "temperature": llm_config.get("temperature", 0.1),
                 "max_tokens": llm_config.get("max_tokens", 4096),
-            },
-        )
+            })
+    except GenaihubAuthError as e:
+        raise RuntimeError(f"GenAI Hub 认证失败 [{e.code}]: {e.message}") from e
 
     llm_time = (time.monotonic() - llm_start) * 1000
 
     if resp.status_code != 200:
-        detail = resp.json().get("error", {}).get("message", resp.text)
-        raise RuntimeError(f"LLM API 调用失败 ({resp.status_code}): {detail}")
+        raise RuntimeError(f"LLM API 调用失败 ({resp.status_code}): {error_detail(llm_config, resp)}")
 
     content = resp.json()["choices"][0]["message"]["content"]
     sql = _extract_sql(content)

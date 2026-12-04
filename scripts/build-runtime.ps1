@@ -89,9 +89,11 @@ if ($pyVer -ne '3.12') {
 }
 $siteDir = Join-Path $runtimeDir 'site-packages'
 & $PipPython -m pip install --disable-pip-version-check --no-cache-dir `
-  -r (Join-Path $repoRoot 'backend\requirements.txt') --target $siteDir
+  -r (Join-Path $repoRoot 'backend\requirements.txt') `
+  -r (Join-Path $repoRoot 'backend\requirements-aad-browser.txt') --target $siteDir
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-foreach ($mod in 'fastapi', 'uvicorn', 'asyncpg', 'cryptography', 'pydantic') {
+# playwright: GenAI Hub browser sign-in; drives the system Edge, no browser download.
+foreach ($mod in 'fastapi', 'uvicorn', 'asyncpg', 'cryptography', 'pydantic', 'playwright') {
   if (-not (Test-Path (Join-Path $siteDir $mod))) {
     throw "site-packages sanity check failed: $mod missing"
   }
