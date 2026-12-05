@@ -1,0 +1,4 @@
+# Optional: headless-browser Entra ID sign-in for the Volvo GenAI Hub provider
+# ("浏览器自动登录 / device code" mode). ROPC sign-in works without it.
+# Browser: system Edge on Windows (no download); Docker installs Chromium.
+playwright==1.65.*

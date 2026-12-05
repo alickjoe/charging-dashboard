@@ -136,6 +136,19 @@ async function doctor() {
     report('site-packages', true, rt.sitePackages);
     report('site-packages/fastapi', fs.existsSync(path.join(rt.sitePackages, 'fastapi')));
     report('site-packages/uvicorn', fs.existsSync(path.join(rt.sitePackages, 'uvicorn')));
+    // Optional: GenAI Hub "browser sign-in" needs playwright + a Chromium-based
+    // browser (system Edge on Windows). ROPC sign-in works without them.
+    const hasPlaywright = fs.existsSync(path.join(rt.sitePackages, 'playwright'));
+    const edgePaths = [
+      process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    ].filter(Boolean);
+    const hasEdge = process.platform !== 'win32' || edgePaths.some((p) => fs.existsSync(p));
+    if (hasPlaywright && hasEdge) {
+      console.log(`${OK} GenAI Hub 浏览器自动登录可用（playwright + Edge）`);
+    } else {
+      console.log(`${INFO} GenAI Hub 浏览器自动登录不可用（${hasPlaywright ? '' : '缺 playwright '}${hasEdge ? '' : '未找到 Edge'}），仍可使用 ROPC 登录`);
+    }
   } catch (err) {
     report('运行时解析', false, err.message);
   }

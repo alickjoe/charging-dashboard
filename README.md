@@ -105,6 +105,18 @@ charging-dashboard/
 
 业务数据源（PostgreSQL）在应用内管理：打开"连接管理"页面添加数据源（主机、端口、库名、账号、密码等），凭据加密后入库；后端启动时按需为已配置的数据源建立连接池。
 
+## AI 大模型接入
+
+「AI 配置」页支持两种提供商：
+
+- **OpenAI 兼容**：填写 API Base URL + API Key（任意 `/chat/completions` 兼容服务）。
+- **Volvo GenAI Hub**：选择环境（QA / PROD），用 Entra ID 账号登录，从模型目录选择 `gaih-*` 部署：
+  - **浏览器自动登录（推荐）**：后台无头浏览器（Windows 用系统 Edge）走 device code 流程，自动填写密码与 TOTP 验证码，约 30 秒；之后 refresh token 自动续期，重启应用也无需重新登录。
+  - **ROPC**：直接用账号密码换 token；账号启用 MFA 时不可用。
+  - 本期仅支持 OpenAI 兼容模型（GPT / DeepSeek / Kimi / on-prem），不支持 Claude；`gaih-gpt-6*` 不支持工具调用，不能用于 AI 查询。
+  - 不在 CEP 内网时，可用环境变量改走 External 网关，见 `.env.example`。
+  - 设计与实测结论：[docs/specs/genaihub-integration.md](docs/specs/genaihub-integration.md)
+
 ## API 端点
 
 | 方法 | 路径 | 说明 |

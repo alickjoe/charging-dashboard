@@ -4,6 +4,7 @@ import json
 import re
 import time
 import logging
+from contextlib import aclosing
 from typing import AsyncGenerator
 
 import httpx
@@ -14,6 +15,8 @@ from app.services.ai_query_settings import (
     load_ai_query_settings,
 )
 from app.services.db_explorer_service import list_schemas, list_tables, list_columns
+from app.services.genaihub.errors import GenaihubAuthError
+from app.services.llm_client import client_verify, error_detail, is_genaihub, send_chat
 from app.services.sql_validator import validate_readonly_sql
 from app.sqlite_store import AnnotationStore, ConnectionStore
 
@@ -650,8 +653,6 @@ async def run_agent_stream(
         skill_section += f"\n\n---\n**REMINDER**: The CRITICAL LANGUAGE REQUIREMENT at the start of this prompt remains in effect. All your responses, reasoning, analysis, and final answers MUST be in {lang_name}. This is non-negotiable."
         system_prompt = system_prompt + skill_section
 
-    api_base = llm_config["api_base"].rstrip("/")
-    api_key = llm_config["api_key"]
     model = llm_config["model"]
 
     # Build messages: system + history (non-system) + new user question
@@ -694,7 +695,7 @@ async def run_agent_stream(
     wrap_up_requested = False
     wrap_up_retries = 0
 
-    async with httpx.AsyncClient(timeout=request_timeout_sec, verify=False) as client:
+    async with httpx.AsyncClient(timeout=request_timeout_sec, verify=client_verify(llm_config)) as client:
         for _round in range(max_rounds):
             elapsed_sec = time.monotonic() - started
 
@@ -770,14 +771,8 @@ async def run_agent_stream(
             )
 
             # Call LLM with streaming + tool definition
-            async with client.stream(
-                "POST",
-                f"{api_base}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
+            try:
+                resp = await send_chat(client, llm_config, {
                     "model": model,
                     # Only the recent window goes to the model; ``messages`` keeps
                     # growing so the whole turn can be persisted.  The run context
@@ -789,15 +784,23 @@ async def run_agent_stream(
                     "stream": True,
                     "tools": [TOOL_DEFINITION],
                     "tool_choice": "none" if wrap_up_requested else "auto",
-                },
-            ) as resp:
+                }, stream=True)
+            except GenaihubAuthError as auth_err:
+                logger.error("[cid=%s] stage=genaihub_auth code=%s", cid, auth_err.code)
+                yield _sse_event("error", {"message": f"GenAI Hub 认证失败 [{auth_err.code}]: {auth_err.message}"})
+                yield _sse_event("done", {"message": ""})
+                return
+            async with aclosing(resp):
                 if resp.status_code != 200:
                     body = await resp.aread()
                     logger.error(
                         "[cid=%s] stage=llm_api status=%d duration_ms=%.1f",
                         cid, resp.status_code, (time.monotonic() - llm_start) * 1000,
                     )
-                    yield _sse_event("error", {"message": f"LLM API 错误 ({resp.status_code})"})
+                    message = f"LLM API 错误 ({resp.status_code})"
+                    if is_genaihub(llm_config):
+                        message += f": {error_detail(llm_config, resp)}"
+                    yield _sse_event("error", {"message": message})
                     yield _sse_event("done", {"message": ""})
                     return
 

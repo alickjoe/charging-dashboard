@@ -19,10 +19,20 @@ from app.schemas.llm import (
     NLQueryResponse,
     AIQuerySettingsUpdate,
     AIQuerySettingsResponse,
+    GenaihubLoginRequest,
+    GenaihubLoginResponse,
+    GenaihubModel,
+    GenaihubStatusResponse,
 )
 from app.sqlite_store import LLMConfigStore, ConversationStore, SkillStore
 from app.services.llm_service import execute_nl_query
 from app.services.llm_agent_service import run_agent_stream
+from app.services.llm_client import client_verify, error_detail, is_genaihub, send_chat
+from app.services.genaihub import catalog as genaihub_catalog
+from app.services.genaihub import token_manager
+from app.services.genaihub.environments import get_env as get_genaihub_env
+from app.services.genaihub.environments import list_envs as list_genaihub_envs
+from app.services.genaihub.errors import GenaihubAuthError
 from app.services.ai_query_settings import (
     AI_QUERY_SETTINGS_DEFAULTS,
     load_ai_query_settings,
@@ -38,18 +48,42 @@ _BACKGROUND_SAVES: set[asyncio.Task] = set()
 
 
 def _row_to_response(row: dict) -> LLMConfigResponse:
+    genaihub = (row.get("provider") or "openai_compatible") == "genaihub"
     return LLMConfigResponse(
         id=row["id"],
         name=row["name"],
         api_base=row["api_base"],
-        api_key_masked=LLMConfigStore.mask_api_key(row["api_key"]),
+        api_key_masked="" if genaihub else LLMConfigStore.mask_api_key(row["api_key"]),
         model=row["model"],
         temperature=row["temperature"],
         max_tokens=row["max_tokens"],
         is_default=bool(row["is_default"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        provider=row.get("provider") or "openai_compatible",
+        genaihub_env=row.get("genaihub_env"),
+        auth_mode=row.get("auth_mode"),
+        aad_username=row.get("aad_username"),
+        has_totp_secret=bool(row.get("aad_totp_secret")),
     )
+
+
+async def _cleanup_token_cache(env_key: str | None, username: str | None) -> None:
+    """Drop a cached GenAI Hub login once no config references it any more."""
+    if not env_key or not username:
+        return
+    key = token_manager.cache_key(env_key, username)
+    for r in await LLMConfigStore.list_all():
+        if (r.get("provider") == "genaihub"
+                and token_manager.cache_key(r.get("genaihub_env") or "", r.get("aad_username") or "") == key):
+            return
+    await token_manager.logout(env_key, username)
+
+
+def _validate_genaihub_model(model: str | None) -> None:
+    err = genaihub_catalog.validate_model_name(model or "")
+    if err:
+        raise HTTPException(status_code=400, detail=err)
 
 
 def _resolve_connections(body: NLQueryRequest) -> list[dict]:
@@ -104,7 +138,16 @@ async def create_llm_config(body: LLMConfigCreate):
         if r["name"] == body.name:
             raise HTTPException(status_code=409, detail=f"LLM 配置 '{body.name}' 已存在")
 
-    row = await LLMConfigStore.create(body.model_dump())
+    data = body.model_dump()
+    if body.provider == "genaihub":
+        _validate_genaihub_model(body.model)
+        data["api_base"] = get_genaihub_env(body.genaihub_env).base_url
+        data["api_key"] = ""
+        data["aad_username"] = body.aad_username.strip()
+    else:
+        for f in ("genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret"):
+            data[f] = None
+    row = await LLMConfigStore.create(data)
     return _row_to_response(row)
 
 
@@ -112,21 +155,121 @@ async def create_llm_config(body: LLMConfigCreate):
 async def update_llm_config(config_id: int, body: LLMConfigUpdate):
     """Update an LLM configuration."""
     data = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not body.clear_totp_secret:
+        data.pop("clear_totp_secret", None)
     if not data:
         raise HTTPException(status_code=400, detail="未提供任何更新字段")
+
+    existing = await LLMConfigStore.get_by_id(config_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"LLM 配置 ID={config_id} 不存在")
+    merged = {**existing, **data}
+    if merged.get("provider") == "genaihub":
+        missing = [f for f in ("genaihub_env", "auth_mode", "aad_username") if not merged.get(f)]
+        if not existing.get("aad_password") and not data.get("aad_password"):
+            missing.append("aad_password")
+        if missing:
+            raise HTTPException(status_code=400, detail=f"GenAI Hub 配置缺少字段: {', '.join(missing)}")
+        _validate_genaihub_model(merged.get("model"))
+        data["api_base"] = get_genaihub_env(merged["genaihub_env"]).base_url
+        if existing.get("provider") != "genaihub":
+            data["api_key"] = ""
+        if "aad_username" in data:
+            data["aad_username"] = data["aad_username"].strip()
+    elif existing.get("provider") == "genaihub":
+        if not merged.get("api_base") or not data.get("api_key"):
+            raise HTTPException(status_code=400, detail="切换为 OpenAI 兼容需要填写 api_base 和 api_key")
 
     row = await LLMConfigStore.update(config_id, data)
     if not row:
         raise HTTPException(status_code=404, detail=f"LLM 配置 ID={config_id} 不存在")
+    if existing.get("provider") == "genaihub" and (
+            row.get("provider") != "genaihub"
+            or row.get("genaihub_env") != existing.get("genaihub_env")
+            or (row.get("aad_username") or "").lower() != (existing.get("aad_username") or "").lower()):
+        await _cleanup_token_cache(existing.get("genaihub_env"), existing.get("aad_username"))
     return _row_to_response(row)
 
 
 @router.delete("/api/v1/llm-configs/{config_id}", status_code=204)
 async def delete_llm_config(config_id: int):
     """Delete an LLM configuration."""
+    existing = await LLMConfigStore.get_by_id(config_id)
     deleted = await LLMConfigStore.delete(config_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"LLM 配置 ID={config_id} 不存在")
+    if existing and existing.get("provider") == "genaihub":
+        await _cleanup_token_cache(existing.get("genaihub_env"), existing.get("aad_username"))
+
+
+# ─── GenAI Hub (Entra ID) ──────────────────────────────────────────
+
+
+def _auth_http_error(exc: GenaihubAuthError) -> HTTPException:
+    return HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message})
+
+
+async def _genaihub_row(config_id: int) -> dict:
+    row = await LLMConfigStore.get_by_id(config_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"LLM 配置 ID={config_id} 不存在")
+    if row.get("provider") != "genaihub":
+        raise HTTPException(status_code=400, detail="该配置不是 GenAI Hub 提供商")
+    return LLMConfigStore.decrypt_api_key(row)
+
+
+@router.get("/api/v1/genaihub/environments")
+async def genaihub_environments():
+    return list_genaihub_envs()
+
+
+@router.post("/api/v1/genaihub/login", response_model=GenaihubLoginResponse)
+async def genaihub_login(body: GenaihubLoginRequest):
+    """Explicit sign-in (ROPC or headless-browser device code); returns the model list."""
+    username, password, totp = body.username.strip(), body.password, body.totp_secret
+    if body.config_id is not None:
+        saved = await _genaihub_row(body.config_id)
+        username = username or saved.get("aad_username") or ""
+        password = password or saved.get("aad_password") or ""
+        totp = totp or saved.get("aad_totp_secret") or ""
+    try:
+        token = await token_manager.login(body.env, body.auth_mode, username, password, totp)
+    except GenaihubAuthError as exc:
+        raise _auth_http_error(exc)
+    models, models_error = [], None
+    try:
+        models = await genaihub_catalog.list_models(body.env, token.access_token, use_cache=False)
+    except Exception as exc:  # noqa: BLE001
+        models_error = f"模型目录获取失败: {str(exc)[:300]}"
+    return GenaihubLoginResponse(
+        account=token.account or username, expires_at=token.expires_at,
+        models=models, models_error=models_error,
+    )
+
+
+@router.get("/api/v1/llm-configs/{config_id}/genaihub/status", response_model=GenaihubStatusResponse)
+async def genaihub_status(config_id: int):
+    row = await _genaihub_row(config_id)
+    return GenaihubStatusResponse(**await token_manager.status(row["genaihub_env"], row["aad_username"]))
+
+
+@router.get("/api/v1/llm-configs/{config_id}/genaihub/models", response_model=list[GenaihubModel])
+async def genaihub_models(config_id: int):
+    """Model catalog with the existing login (never starts a browser)."""
+    row = await _genaihub_row(config_id)
+    try:
+        token = await token_manager.get_token(row)
+        return await genaihub_catalog.list_models(row["genaihub_env"], token)
+    except GenaihubAuthError as exc:
+        raise _auth_http_error(exc)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"模型目录获取失败: {str(exc)[:300]}")
+
+
+@router.post("/api/v1/llm-configs/{config_id}/genaihub/logout", status_code=204)
+async def genaihub_logout(config_id: int):
+    row = await _genaihub_row(config_id)
+    await token_manager.logout(row["genaihub_env"], row["aad_username"])
 
 
 @router.post("/api/v1/llm-configs/{config_id}/test", response_model=TestLLMResponse)
@@ -137,40 +280,37 @@ async def test_llm_config(config_id: int):
         raise HTTPException(status_code=404, detail=f"LLM 配置 ID={config_id} 不存在")
 
     row = LLMConfigStore.decrypt_api_key(row)
-    api_base = row["api_base"].rstrip("/")
-    api_key = row["api_key"]
     model = row["model"]
 
     try:
         start = time.monotonic()
-        async with httpx.AsyncClient(timeout=15, verify=False) as client:
-            resp = await client.post(
-                f"{api_base}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "max_tokens": 5,
-                },
-            )
+        async with httpx.AsyncClient(timeout=15 if not is_genaihub(row) else 60,
+                                     verify=client_verify(row)) as client:
+            resp = await send_chat(client, row, {
+                "model": model,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 5 if not is_genaihub(row) else 16,
+            })
         latency = (time.monotonic() - start) * 1000
 
         if resp.status_code == 200:
+            message = f"连接成功 (模型: {model})"
+            if is_genaihub(row) and not genaihub_catalog.supports_tools(model):
+                message += "；注意：该模型在 chat/completions 上不支持工具调用，不能用于 AI 查询"
             return TestLLMResponse(
                 status="ok",
-                message=f"连接成功 (模型: {model})",
+                message=message,
                 latency_ms=round(latency, 2),
             )
         else:
-            detail = resp.json().get("error", {}).get("message", resp.text)
+            detail = error_detail(row, resp)
             return TestLLMResponse(
                 status="error",
                 message=f"API 返回错误 ({resp.status_code}): {detail}",
                 latency_ms=round(latency, 2),
             )
+    except GenaihubAuthError as e:
+        return TestLLMResponse(status="error", message=f"GenAI Hub 认证失败 [{e.code}]: {e.message}")
     except httpx.TimeoutException:
         return TestLLMResponse(status="error", message="连接超时")
     except Exception as e:

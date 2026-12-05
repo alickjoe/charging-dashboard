@@ -1,12 +1,15 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Row, Col, Modal, Form, Input, InputNumber, Switch, Button, Spin, Alert, Card, Space, Typography } from 'antd';
-import { PlusOutlined } from '@ant-design/icons';
-import { fetchLLMConfigs, createLLMConfig, updateLLMConfig, fetchAIQuerySettings, updateAIQuerySettings } from '../api/llm';
+import { Row, Col, Modal, Form, Input, InputNumber, Switch, Button, Spin, Alert, Card, Space, Typography, Radio, AutoComplete, Tag, Checkbox } from 'antd';
+import { PlusOutlined, LoginOutlined } from '@ant-design/icons';
+import {
+  fetchLLMConfigs, createLLMConfig, updateLLMConfig, fetchAIQuerySettings, updateAIQuerySettings,
+  fetchGenaihubEnvironments, fetchGenaihubModels, genaihubLogin, apiErrorMessage,
+} from '../api/llm';
 import type { AIQuerySettingsUpdate, AIQuerySettingsValues } from '../api/llm';
 import LLMConfigCard from '../components/LLMConfigCard';
-import type { LLMConfig, LLMConfigFormData } from '../types';
+import type { GenaihubModel, LLMConfig, LLMConfigFormData } from '../types';
 import { useTranslation } from 'react-i18next';
 import { useToast } from '../components/Toast';
 
@@ -37,6 +40,19 @@ export default function LLMConfigPage() {
   const [editingConfig, setEditingConfig] = useState<LLMConfig | null>(null);
   const [form] = Form.useForm<LLMConfigFormData>();
   const [saving, setSaving] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [gaihModels, setGaihModels] = useState<GenaihubModel[]>([]);
+  const watchedProvider = Form.useWatch('provider', form);
+  const watchedAuthMode = Form.useWatch('auth_mode', form);
+  const watchedEnv = Form.useWatch('genaihub_env', form);
+  const watchedModel = Form.useWatch('model', form);
+  const isGenaihub = watchedProvider === 'genaihub';
+
+  const { data: gaihEnvs } = useQuery({
+    queryKey: ['genaihub-environments'],
+    queryFn: fetchGenaihubEnvironments,
+    staleTime: Infinity,
+  });
 
   const { data: configs, isLoading, isError } = useQuery({
     queryKey: ['llm-configs'],
@@ -84,47 +100,118 @@ export default function LLMConfigPage() {
 
   const handleAdd = () => {
     setEditingConfig(null);
+    setGaihModels([]);
     form.resetFields();
-    form.setFieldsValue({ temperature: 0.1, max_tokens: 4096, is_default: false, model: 'gpt-4o' });
+    form.setFieldsValue({
+      temperature: 0.1, max_tokens: 4096, is_default: false, model: 'gpt-4o',
+      provider: 'openai_compatible', genaihub_env: 'qa', auth_mode: 'device_browser',
+    });
     setModalOpen(true);
   };
 
   const handleEdit = (cfg: LLMConfig) => {
     setEditingConfig(cfg);
+    setGaihModels([]);
+    form.resetFields();
     form.setFieldsValue({
       name: cfg.name,
-      api_base: cfg.api_base,
+      api_base: cfg.provider === 'genaihub' ? '' : cfg.api_base,
       api_key: '',
       model: cfg.model,
       temperature: cfg.temperature,
       max_tokens: cfg.max_tokens,
       is_default: cfg.is_default,
+      provider: cfg.provider ?? 'openai_compatible',
+      genaihub_env: cfg.genaihub_env ?? 'qa',
+      auth_mode: cfg.auth_mode ?? 'device_browser',
+      aad_username: cfg.aad_username ?? '',
+      aad_password: '',
+      aad_totp_secret: '',
+      clear_totp_secret: false,
     });
     setModalOpen(true);
+    if (cfg.provider === 'genaihub') {
+      // Uses the existing login only — never starts a browser.
+      fetchGenaihubModels(cfg.id).then(setGaihModels).catch(() => undefined);
+    }
+  };
+
+  const handleGenaihubLogin = async () => {
+    try {
+      const values = await form.validateFields(['genaihub_env', 'auth_mode', 'aad_username']);
+      const extra = form.getFieldsValue(['aad_password', 'aad_totp_secret']);
+      setLoggingIn(true);
+      const res = await genaihubLogin({
+        env: values.genaihub_env!,
+        auth_mode: values.auth_mode!,
+        username: values.aad_username,
+        password: extra.aad_password || undefined,
+        totp_secret: extra.aad_totp_secret || undefined,
+        config_id: editingConfig?.provider === 'genaihub' ? editingConfig.id : undefined,
+      });
+      setGaihModels(res.models);
+      toast.success(t('llm.genaihub.loginOk', { account: res.account, count: res.models.length }), 5);
+      if (res.models_error) toast.error(res.models_error, 6);
+      const current = form.getFieldValue('model');
+      if ((!current || !current.startsWith('gaih-')) && res.models.some((m) => m.name === 'gaih-gpt-5-1')) {
+        form.setFieldsValue({ model: 'gaih-gpt-5-1' });
+      }
+      if (editingConfig) queryClient.invalidateQueries({ queryKey: ['genaihub-status', editingConfig.id] });
+    } catch (err: any) {
+      if (err?.errorFields) return;
+      toast.error(apiErrorMessage(err, t('llm.genaihub.loginFail')), 8);
+    } finally {
+      setLoggingIn(false);
+    }
   };
 
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields();
       setSaving(true);
+      const payload: Partial<LLMConfigFormData> = { ...values };
+      if (payload.provider === 'genaihub') {
+        delete payload.api_base;
+        delete payload.api_key;
+        if (!payload.aad_password) delete payload.aad_password;
+        if (!payload.aad_totp_secret) delete payload.aad_totp_secret;
+      } else {
+        for (const k of ['genaihub_env', 'auth_mode', 'aad_username', 'aad_password', 'aad_totp_secret', 'clear_totp_secret'] as const) {
+          delete payload[k];
+        }
+        if (editingConfig && !payload.api_key) delete payload.api_key;
+      }
+      if (!payload.clear_totp_secret) delete payload.clear_totp_secret;
       if (editingConfig) {
-        const payload: Partial<LLMConfigFormData> = { ...values };
-        if (!payload.api_key) delete payload.api_key;
         await updateLLMConfig(editingConfig.id, payload);
         toast.success(t('msg.updated'));
       } else {
-        await createLLMConfig(values);
+        await createLLMConfig(payload as LLMConfigFormData);
         toast.success(t('msg.created'));
       }
       queryClient.invalidateQueries({ queryKey: ['llm-configs'] });
+      queryClient.invalidateQueries({ queryKey: ['genaihub-status'] });
       setModalOpen(false);
     } catch (err: any) {
-      const msg = err?.response?.data?.detail || err?.message || t('msg.operationFail');
-      toast.error(msg);
+      if (err?.errorFields) return;
+      toast.error(apiErrorMessage(err, t('msg.operationFail')));
     } finally {
       setSaving(false);
     }
   };
+
+  const modelOptions = gaihModels.map((m) => ({
+    value: m.name,
+    label: (
+      <Space size={4}>
+        <span>{m.name}</span>
+        {m.onprem ? <Tag color="purple">{t('llm.genaihub.onprem')}</Tag> : null}
+        {!m.supports_tools ? <Tag color="orange">{t('llm.genaihub.noTools')}</Tag> : null}
+      </Space>
+    ),
+  }));
+  const selectedNoTools = gaihModels.find((m) => m.name === watchedModel)?.supports_tools === false;
+  const envBaseUrl = gaihEnvs?.find((e) => e.key === watchedEnv)?.base_url;
 
   return (
     <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
@@ -289,18 +376,120 @@ export default function LLMConfigPage() {
         width={560}
       >
         <Form form={form} layout="vertical">
+          <Form.Item name="provider" label={t('llm.genaihub.provider')}>
+            <Radio.Group
+              optionType="button"
+              options={[
+                { value: 'openai_compatible', label: t('llm.genaihub.providerOpenai') },
+                { value: 'genaihub', label: t('llm.genaihub.providerGenaihub') },
+              ]}
+              onChange={() => setGaihModels([])}
+            />
+          </Form.Item>
           <Form.Item name="name" label={t('llm.name')} rules={[{ required: true, message: t('validation.nameRequired') }]}>
             <Input placeholder={t('llm.namePlaceholder')} />
           </Form.Item>
-          <Form.Item name="api_base" label={t('llm.apiBase')} rules={[{ required: true, message: t('validation.apiBaseRequired') }]}>
-            <Input placeholder={t('llm.apiBasePlaceholder')} />
-          </Form.Item>
-          <Form.Item name="api_key" label={t('llm.apiKey')} rules={[{ required: !editingConfig, message: t('validation.apiKeyRequired') }]}>
-            <Input.Password placeholder={editingConfig ? t('connectionForm.passwordEditPlaceholder') : t('llm.apiKeyPlaceholder')} />
-          </Form.Item>
-          <Form.Item name="model" label={t('llm.model')} rules={[{ required: true }]}>
-            <Input placeholder={t('llm.modelPlaceholder')} />
-          </Form.Item>
+          {!isGenaihub ? (
+            <>
+              <Form.Item name="api_base" label={t('llm.apiBase')} rules={[{ required: true, message: t('validation.apiBaseRequired') }]}>
+                <Input placeholder={t('llm.apiBasePlaceholder')} />
+              </Form.Item>
+              <Form.Item
+                name="api_key"
+                label={t('llm.apiKey')}
+                rules={[{ required: !editingConfig || editingConfig.provider === 'genaihub', message: t('validation.apiKeyRequired') }]}
+              >
+                <Input.Password placeholder={editingConfig && editingConfig.provider !== 'genaihub' ? t('connectionForm.passwordEditPlaceholder') : t('llm.apiKeyPlaceholder')} />
+              </Form.Item>
+              <Form.Item name="model" label={t('llm.model')} rules={[{ required: true }]}>
+                <Input placeholder={t('llm.modelPlaceholder')} />
+              </Form.Item>
+            </>
+          ) : (
+            <>
+              <Form.Item name="genaihub_env" label={t('llm.genaihub.env')} extra={envBaseUrl} rules={[{ required: true }]}>
+                <Radio.Group
+                  options={(gaihEnvs ?? [{ key: 'qa', label: 'QA' }, { key: 'prd', label: 'PROD' }]).map((e) => ({ value: e.key, label: e.label }))}
+                  onChange={() => setGaihModels([])}
+                />
+              </Form.Item>
+              <Form.Item
+                name="auth_mode"
+                label={t('llm.genaihub.authMode')}
+                extra={watchedAuthMode === 'device_browser' ? t('llm.genaihub.authModeBrowserHint') : t('llm.genaihub.authModeRopcHint')}
+              >
+                <Radio.Group
+                  options={[
+                    { value: 'device_browser', label: t('llm.genaihub.authModeBrowser') },
+                    { value: 'ropc', label: t('llm.genaihub.authModeRopc') },
+                  ]}
+                />
+              </Form.Item>
+              <Form.Item name="aad_username" label={t('llm.genaihub.username')} rules={[{ required: true, message: t('llm.genaihub.usernameRequired') }]}>
+                <Input placeholder="name@volvo.com" autoComplete="off" />
+              </Form.Item>
+              <Form.Item
+                name="aad_password"
+                label={t('llm.genaihub.password')}
+                rules={[{ required: !editingConfig || editingConfig.provider !== 'genaihub', message: t('llm.genaihub.passwordRequired') }]}
+              >
+                <Input.Password
+                  autoComplete="new-password"
+                  placeholder={editingConfig?.provider === 'genaihub' ? t('connectionForm.passwordEditPlaceholder') : ''}
+                />
+              </Form.Item>
+              {watchedAuthMode === 'device_browser' ? (
+                <>
+                  <Form.Item name="aad_totp_secret" label={t('llm.genaihub.totp')} extra={t('llm.genaihub.totpHint')}>
+                    <Input.Password
+                      autoComplete="off"
+                      placeholder={editingConfig?.has_totp_secret ? t('connectionForm.passwordEditPlaceholder') : t('llm.genaihub.totpPlaceholder')}
+                    />
+                  </Form.Item>
+                  {editingConfig?.has_totp_secret ? (
+                    <Form.Item name="clear_totp_secret" valuePropName="checked" style={{ marginTop: -12 }}>
+                      <Checkbox>{t('llm.genaihub.clearTotp')}</Checkbox>
+                    </Form.Item>
+                  ) : null}
+                </>
+              ) : null}
+              <Form.Item style={{ marginBottom: 12 }}>
+                <Button icon={<LoginOutlined />} loading={loggingIn} onClick={handleGenaihubLogin}>
+                  {loggingIn ? t('llm.genaihub.loggingIn') : t('llm.genaihub.loginAndLoad')}
+                </Button>
+              </Form.Item>
+              <Form.Item
+                name="model"
+                label={t('llm.model')}
+                extra={gaihModels.length ? t('llm.genaihub.modelCount', { count: gaihModels.length }) : t('llm.genaihub.modelHint')}
+                rules={[
+                  { required: true },
+                  {
+                    validator: (_, v: string) =>
+                      v && v.toLowerCase().startsWith('gaih-claude')
+                        ? Promise.reject(new Error(t('llm.genaihub.claudeUnsupported')))
+                        : Promise.resolve(),
+                  },
+                  {
+                    warningOnly: true,
+                    validator: (_, v: string) =>
+                      v && gaihModels.length && !gaihModels.some((m) => m.name === v)
+                        ? Promise.reject(new Error(t('llm.genaihub.modelNotInCatalog')))
+                        : Promise.resolve(),
+                  },
+                ]}
+              >
+                <AutoComplete
+                  options={modelOptions}
+                  placeholder="gaih-gpt-5-1"
+                  filterOption={(input, option) => String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())}
+                />
+              </Form.Item>
+              {selectedNoTools ? (
+                <Alert type="warning" showIcon style={{ marginBottom: 16 }} message={t('llm.genaihub.noToolsWarning')} />
+              ) : null}
+            </>
+          )}
           <Form.Item name="temperature" label={t('llm.temperature')}>
             <InputNumber min={0} max={2} step={0.1} style={{ width: '100%' }} />
           </Form.Item>

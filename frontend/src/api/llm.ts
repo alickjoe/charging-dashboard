@@ -1,5 +1,17 @@
 import api from './client';
-import type { LLMConfig, LLMConfigFormData, NLQueryRequest, NLQueryResponse, SSEEvent } from '../types';
+import type {
+  GenaihubAuthMode,
+  GenaihubEnvironment,
+  GenaihubEnvKey,
+  GenaihubLoginResult,
+  GenaihubModel,
+  GenaihubStatus,
+  LLMConfig,
+  LLMConfigFormData,
+  NLQueryRequest,
+  NLQueryResponse,
+  SSEEvent,
+} from '../types';
 
 export async function fetchLLMConfigs(): Promise<LLMConfig[]> {
   const { data } = await api.get<LLMConfig[]>('/llm-configs');
@@ -21,8 +33,58 @@ export async function deleteLLMConfig(id: number): Promise<void> {
 }
 
 export async function testLLMConfig(id: number): Promise<{ status: string; message: string; latency_ms: number }> {
-  const { data } = await api.post(`/llm-configs/${id}/test`);
+  // GenAI Hub may need a token refresh before the request; allow more time.
+  const { data } = await api.post(`/llm-configs/${id}/test`, undefined, { timeout: 90000 });
   return data;
+}
+
+// ─── Volvo GenAI Hub (Entra ID) ────────────────────────────────────
+
+export async function fetchGenaihubEnvironments(): Promise<GenaihubEnvironment[]> {
+  const { data } = await api.get<GenaihubEnvironment[]>('/genaihub/environments');
+  return data;
+}
+
+export interface GenaihubLoginRequest {
+  env: GenaihubEnvKey;
+  auth_mode: GenaihubAuthMode;
+  username?: string;
+  password?: string;
+  totp_secret?: string;
+  /** Saved config used to fill blank credentials (edit form). */
+  config_id?: number;
+}
+
+/** Explicit sign-in; the headless-browser mode can take up to ~3 minutes. */
+export async function genaihubLogin(req: GenaihubLoginRequest): Promise<GenaihubLoginResult> {
+  const { data } = await api.post<GenaihubLoginResult>('/genaihub/login', req, { timeout: 240000 });
+  return data;
+}
+
+export async function fetchGenaihubStatus(configId: number): Promise<GenaihubStatus> {
+  const { data } = await api.get<GenaihubStatus>(`/llm-configs/${configId}/genaihub/status`);
+  return data;
+}
+
+export async function fetchGenaihubModels(configId: number): Promise<GenaihubModel[]> {
+  const { data } = await api.get<GenaihubModel[]>(`/llm-configs/${configId}/genaihub/models`, { timeout: 60000 });
+  return data;
+}
+
+export async function genaihubLogout(configId: number): Promise<void> {
+  await api.post(`/llm-configs/${configId}/genaihub/logout`);
+}
+
+/** Error text from an axios error; GenAI Hub auth errors carry `{code, message}`. */
+export function apiErrorMessage(err: any, fallback: string): string {
+  const detail = err?.response?.data?.detail;
+  if (detail && typeof detail === 'object' && 'message' in detail) {
+    return detail.code ? `[${detail.code}] ${detail.message}` : String(detail.message);
+  }
+  if (Array.isArray(detail)) {
+    return detail.map((d: any) => d?.msg ?? String(d)).join('; ');
+  }
+  return detail || err?.message || fallback;
 }
 
 export async function executeNLQuery(req: NLQueryRequest): Promise<NLQueryResponse> {
