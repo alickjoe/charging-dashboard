@@ -826,3 +826,14 @@ PostgreSQL 查询结果有两条序列化路径，两条路径的规则**不同*
 ## 20. 实施记录
 
 （实施阶段按里程碑追加。）
+
+### 20.1 M1–M7：完整移植与切换（版本 0.2.0-rust.1）
+
+- `backend-rs/` 完成全部路由、SQLite 存储、PostgreSQL 连接池、WSS 隧道、LLM/GenAI Hub 客户端和 Agent 流的移植。浏览器自动登录改由 Node sidecar（`backend-rs/sidecar/aad-browser/`）实现。
+- 运行时包（M7）只包含 Rust 可执行文件和 sidecar，不再捆绑 CPython；npm 以 `next` 标签发布预览版 `0.2.0-rust.1`。
+- 已知差异见 [backend-rs/COMPAT.md](../../backend-rs/COMPAT.md)。
+- 验证：
+  - `cargo test` 共 60 个单元/集成测试通过（包含 `test_genaihub.py` 中除 TOTP 外的全部用例）。
+  - 用同一份 `DATA_DIR` 副本并排运行 Python 与 Rust 后端，逐字节比对 SQLite 相关接口、真实 PostgreSQL 上的元数据/表数据/查询/自动补全/连接测试接口，以及 404/405/307/422 响应；差异仅限 COMPAT 中列出的项。
+  - 在 Rust 后端上用真实 LLM 跑通 `/nl-query-stream`（Agent 循环、SQL 执行、会话持久化），并验证 GenAI Hub 的状态、模型列表与连接测试。
+- 未验证：浏览器自动登录 sidecar 的真实 Entra 登录流程。

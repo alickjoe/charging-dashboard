@@ -16,8 +16,8 @@ const DEFAULT_PORT = 8000;
 const PORT_SCAN_MIN = 8001;
 const PORT_SCAN_MAX = 8099;
 
-// Backend /health polling budget (first cold start imports the whole
-// site-packages tree, so keep this generous).
+// Backend /health polling budget (the Rust backend is usually ready in well
+// under a second; the generous budget covers slow disks / AV scanning).
 const HEALTH_RETRIES = 90;
 const HEALTH_DELAY_MS = 500;
 

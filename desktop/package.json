@@ -1,7 +1,7 @@
 {
   "name": "aidbquery",
   "version": "0.1.0",
-  "description": "AI DB Query desktop launcher — Electron standalone window + embedded FastAPI backend, installed and started from the command line",
+  "description": "AI DB Query desktop launcher 鈥?Electron standalone window + embedded Rust backend, installed and started from the command line",
   "license": "UNLICENSED",
   "repository": {
     "type": "git",
@@ -14,7 +14,7 @@
     "dashboard",
     "charts",
     "electron",
-    "fastapi"
+    "rust"
   ],
   "bin": {
     "adq": "bin/adq.js"

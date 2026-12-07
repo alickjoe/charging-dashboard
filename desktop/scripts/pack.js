@@ -1,7 +1,7 @@
 'use strict';
 
-// Assembles desktop/vendor (frontend dist + backend source) and packs the
-// main `aidbquery` npm tarball.
+// Assembles desktop/vendor (frontend dist) and packs the main `aidbquery`
+// npm tarball. The backend is the Rust binary shipped in the runtime package.
 //
 // Usage (from the repo root):
 //   node desktop/scripts/pack.js
@@ -16,7 +16,6 @@ const path = require('path');
 const repoRoot = path.resolve(__dirname, '..', '..');
 const desktopDir = path.join(repoRoot, 'desktop');
 const frontendDir = path.join(repoRoot, 'frontend');
-const backendDir = path.join(repoRoot, 'backend');
 const vendorDir = path.join(desktopDir, 'vendor');
 
 function sh(cmd, args, opts = {}) {
@@ -54,10 +53,9 @@ function main() {
   // 2. Assemble vendor/
   console.log('[2/3] Assembling vendor/ ...');
   rmRf(vendorDir);
-  fs.cpSync(path.join(backendDir, 'app'), path.join(vendorDir, 'backend', 'app'), { recursive: true });
   fs.cpSync(frontendDist, path.join(vendorDir, 'frontend-dist'), { recursive: true });
-  if (!fs.existsSync(path.join(vendorDir, 'backend', 'app', 'main.py'))) {
-    throw new Error('vendor/backend 组装失败');
+  if (!fs.existsSync(path.join(vendorDir, 'frontend-dist', 'index.html'))) {
+    throw new Error('vendor/frontend-dist 组装失败');
   }
 
   // 3. npm pack

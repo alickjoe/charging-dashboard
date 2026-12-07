@@ -1,0 +1,17 @@
+{
+  "name": "aidbquery-aad-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless Entra ID device-code auto-login sidecar for the aidbquery Rust backend",
+  "type": "module",
+  "main": "login.mjs",
+  "scripts": {
+    "test": "node --test totp.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}

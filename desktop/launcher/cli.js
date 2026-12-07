@@ -25,16 +25,12 @@ function die(message) {
 }
 
 function vendorSanity() {
-  const { backendDir, frontendDist } = runtimeMod.vendorDirs();
-  const backendEntry = path.join(backendDir, 'app', 'main.py');
+  const { frontendDist } = runtimeMod.vendorDirs();
   const frontendEntry = path.join(frontendDist, 'index.html');
-  if (!fs.existsSync(backendEntry)) {
-    throw new Error(`后端源码缺失: ${backendEntry}（安装包不完整，请重装 npm 包）`);
-  }
   if (!fs.existsSync(frontendEntry)) {
     throw new Error(`前端资源缺失: ${frontendEntry}（安装包不完整，请重装 npm 包）`);
   }
-  return { backendDir, frontendDist };
+  return { frontendDist };
 }
 
 // ---------------------------------------------------------------------------
@@ -55,6 +51,9 @@ function start() {
     detached: true,
     stdio: 'ignore',
     windowsHide: false,
+    // Real node.exe for the backend's browser sign-in sidecar, so the
+    // Electron main process need not fall back to ELECTRON_RUN_AS_NODE.
+    env: { ...process.env, AIDB_LAUNCHER_NODE: process.execPath },
   });
   child.unref();
 
@@ -82,15 +81,19 @@ function start() {
 
 async function check() {
   const rt = runtimeMod.resolveRuntime();
-  const { backendDir } = vendorSanity();
+  vendorSanity();
+  console.log(`${OK} Rust 后端: ${rt.backendExe}`);
+  const missingSidecar = runtimeMod.missingSidecarFiles(rt.sidecarDir);
+  if (missingSidecar.length) {
+    die(`浏览器登录 sidecar 不完整，缺少: ${missingSidecar.join(', ')}（安装包不完整，请重装 npm 包）`);
+  }
+  console.log(`${OK} 浏览器登录 sidecar: ${rt.sidecarDir}`);
 
   const port = await backend.pickPort();
   console.log(`${INFO} 启动后端 (port ${port})…`);
 
   const handle = backend.startBackend({
-    pythonExe: rt.pythonExe,
-    backendDir,
-    sitePackages: rt.sitePackages,
+    backendExe: rt.backendExe,
     port,
     dataDir: env.dataDir(),
   });
@@ -131,23 +134,30 @@ async function doctor() {
   try {
     const rt = runtimeMod.resolveRuntime();
     report('运行时解析', true, rt.runtimeDir);
-    report('便携 Python', true, rt.pythonExe);
+    report('Rust 后端', true, rt.backendExe);
     report('Electron', true, rt.electronExe);
-    report('site-packages', true, rt.sitePackages);
-    report('site-packages/fastapi', fs.existsSync(path.join(rt.sitePackages, 'fastapi')));
-    report('site-packages/uvicorn', fs.existsSync(path.join(rt.sitePackages, 'uvicorn')));
-    // Optional: GenAI Hub "browser sign-in" needs playwright + a Chromium-based
-    // browser (system Edge on Windows). ROPC sign-in works without them.
-    const hasPlaywright = fs.existsSync(path.join(rt.sitePackages, 'playwright'));
+    // GenAI Hub "browser sign-in" sidecar (login.mjs + playwright-core),
+    // shipped in the runtime package next to the backend binary.
+    const missingSidecar = runtimeMod.missingSidecarFiles(rt.sidecarDir);
+    report(
+      '浏览器登录 sidecar (login.mjs / totp.mjs / playwright-core)',
+      missingSidecar.length === 0,
+      missingSidecar.length ? `缺少: ${missingSidecar.join(', ')}` : rt.sidecarDir,
+    );
+    const nodeForSidecar = backend.nodeEnvForSidecar().AIDBQUERY_NODE;
+    report('sidecar 使用的 Node', fs.existsSync(nodeForSidecar), nodeForSidecar);
+    // Optional: browser sign-in also needs a Chromium-based browser (system
+    // Edge on Windows). ROPC sign-in works without it.
+    const hasPlaywright = missingSidecar.length === 0;
     const edgePaths = [
       process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
       process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     ].filter(Boolean);
     const hasEdge = process.platform !== 'win32' || edgePaths.some((p) => fs.existsSync(p));
     if (hasPlaywright && hasEdge) {
-      console.log(`${OK} GenAI Hub 浏览器自动登录可用（playwright + Edge）`);
+      console.log(`${OK} GenAI Hub 浏览器自动登录可用（sidecar + Edge）`);
     } else {
-      console.log(`${INFO} GenAI Hub 浏览器自动登录不可用（${hasPlaywright ? '' : '缺 playwright '}${hasEdge ? '' : '未找到 Edge'}），仍可使用 ROPC 登录`);
+      console.log(`${INFO} GenAI Hub 浏览器自动登录不可用（${hasPlaywright ? '' : '缺 sidecar '}${hasEdge ? '' : '未找到 Edge'}），仍可使用 ROPC 登录`);
     }
   } catch (err) {
     report('运行时解析', false, err.message);
@@ -155,8 +165,7 @@ async function doctor() {
 
   // 3. Vendored app assets
   try {
-    const { backendDir, frontendDist } = vendorSanity();
-    report('后端源码 (vendor/backend)', true, backendDir);
+    const { frontendDist } = vendorSanity();
     report('前端资源 (vendor/frontend-dist)', true, frontendDist);
   } catch (err) {
     report('应用资源', false, err.message);

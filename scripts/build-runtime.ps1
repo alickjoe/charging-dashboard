@@ -1,28 +1,42 @@
 <#
 .SYNOPSIS
-  Builds the aidbquery-runtime-win32-x64 npm package: a portable CPython 3.12,
-  the pre-installed backend site-packages, and the Electron runtime.
-  Everything is pinned by SHA-256 so CI builds are reproducible.
+  Builds the aidbquery-runtime-win32-x64 npm package: the Rust backend
+  (aidbquery-backend.exe), its GenAI Hub browser sign-in sidecar
+  (login.mjs + playwright-core) and the Electron runtime. No Python.
+  Electron is pinned by SHA-256 so CI builds are reproducible.
 
 .DESCRIPTION
   Run on Windows (CI or a local Windows box) from the repo root:
     powershell -ExecutionPolicy Bypass -File scripts/build-runtime.ps1 [-RuntimePkgVersion 1.2.3]
 
+  Requires: cargo (stable, x86_64-pc-windows-msvc) unless -SkipCargoBuild /
+  -BackendExe is used, and Node.js/npm (sidecar install + npm pack).
+
+  Testing without a Rust toolchain:
+    ... build-runtime.ps1 -BackendExe C:\path\to\aidbquery-backend.exe
+  (-BackendExe implies -SkipCargoBuild; the file is copied in as
+  backend\aidbquery-backend.exe.)
+
+  Package layout (inside the tarball):
+    runtime/backend/aidbquery-backend.exe
+    runtime/backend/sidecar/aad-browser/{package.json,login.mjs,totp.mjs,node_modules/}
+    runtime/electron/electron.exe ...
+
   Output: desktop/runtime-build/package/aidbquery-runtime-win32-x64-<version>.tgz
 #>
 param(
-  [string]$PbsUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.12.14%2B20260901-x86_64-pc-windows-msvc-install_only.tar.gz",
-  # sha256 of cpython-3.12.14+20260901-x86_64-pc-windows-msvc-install_only.tar.gz
-  [string]$PbsSha256 = "e90c1b6419da3bd812dd73bb3de40287a21abf153438147639ec5e20375ea93f",
   [string]$ElectronVersion = "34.5.8",
   # sha256 of electron-v34.5.8-win32-x64.zip (from the official SHASUMS256.txt)
   [string]$ElectronSha256 = "ac880c62339b91c6833b3edaabbb62d9148b27f01b410a3b2100cb4ce92b7b11",
   [string]$RuntimePkgVersion = "",
   [string]$OutDir = "",
-  # Interpreter used for `pip install --target`. Must be CPython 3.12 win-amd64
-  # so the binary wheels (pydantic-core, cryptography, asyncpg) match the
-  # bundled python-build-standalone runtime.
-  [string]$PipPython = "python"
+  # Skip `cargo build --release`; use the existing binary at -BackendExe
+  # (default: backend-rs/target/release/aidbquery-backend.exe).
+  [switch]$SkipCargoBuild,
+  # Pre-built backend binary to package. Implies -SkipCargoBuild.
+  [string]$BackendExe = "",
+  # Sidecar source directory (package.json + package-lock.json + *.mjs).
+  [string]$SidecarSrc = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +48,13 @@ if (-not $RuntimePkgVersion) {
   $RuntimePkgVersion = $pkg.version
 }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'desktop\runtime-build' }
+$cargoManifest = Join-Path $repoRoot 'backend-rs\Cargo.toml'
+if ($BackendExe) {
+  $SkipCargoBuild = $true
+} else {
+  $BackendExe = Join-Path $repoRoot 'backend-rs\target\release\aidbquery-backend.exe'
+}
+if (-not $SidecarSrc) { $SidecarSrc = Join-Path $repoRoot 'backend-rs\sidecar\aad-browser' }
 
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Assert-Sha256($file, $expected) {
@@ -51,6 +72,7 @@ $protected = @(
   (Join-Path $repoRoot 'desktop\vendor'),
   (Join-Path $repoRoot 'scripts'),
   (Join-Path $repoRoot 'backend'),
+  (Join-Path $repoRoot 'backend-rs'),
   (Join-Path $repoRoot 'frontend')
 ) | ForEach-Object { [System.IO.Path]::GetFullPath($_) }
 if ($protected -contains $fullOut.TrimEnd('\')) {
@@ -61,47 +83,52 @@ New-Item -ItemType Directory -Force -Path $fullOut | Out-Null
 $OutDir = $fullOut
 $downloads = Join-Path $OutDir '_downloads'
 New-Item -ItemType Directory -Force -Path $downloads | Out-Null
-
-# ---------------------------------------------------------------------------
-Write-Step "1/5 Download + verify python-build-standalone"
-# ---------------------------------------------------------------------------
-$pbsFile = Join-Path $downloads 'pbs-cpython-install_only.tar.gz'
-Invoke-WebRequest -Uri $PbsUrl -OutFile $pbsFile -UseBasicParsing
-Assert-Sha256 $pbsFile $PbsSha256
-
-Write-Step "2/5 Extract portable Python"
-$pythonStage = Join-Path $OutDir '_python'
-New-Item -ItemType Directory -Force -Path $pythonStage | Out-Null
-tar -xzf $pbsFile -C $pythonStage
-if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
 $runtimeDir = Join-Path $OutDir 'runtime'
-New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
-Move-Item (Join-Path $pythonStage 'python') (Join-Path $runtimeDir 'python')
-Remove-Item -Recurse -Force $pythonStage
-& (Join-Path $runtimeDir 'python\python.exe') -VV
+$backendDir = Join-Path $runtimeDir 'backend'
+New-Item -ItemType Directory -Force -Path $backendDir | Out-Null
 
 # ---------------------------------------------------------------------------
-Write-Step "3/5 Install backend dependencies into site-packages"
+Write-Step "1/4 Rust backend (aidbquery-backend.exe)"
 # ---------------------------------------------------------------------------
-$pyVer = & $PipPython -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
-if ($pyVer -ne '3.12') {
-  throw "PipPython must be CPython 3.12 (got $pyVer) so binary wheels match the bundled runtime"
+if ($SkipCargoBuild) {
+  Write-Host "  cargo build skipped; using $BackendExe"
+} else {
+  cargo build --release --manifest-path $cargoManifest
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
-$siteDir = Join-Path $runtimeDir 'site-packages'
-& $PipPython -m pip install --disable-pip-version-check --no-cache-dir `
-  -r (Join-Path $repoRoot 'backend\requirements.txt') `
-  -r (Join-Path $repoRoot 'backend\requirements-aad-browser.txt') --target $siteDir
-if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-# playwright: GenAI Hub browser sign-in; drives the system Edge, no browser download.
-foreach ($mod in 'fastapi', 'uvicorn', 'asyncpg', 'cryptography', 'pydantic', 'playwright') {
-  if (-not (Test-Path (Join-Path $siteDir $mod))) {
-    throw "site-packages sanity check failed: $mod missing"
-  }
-}
-Write-Host "  site-packages OK"
+if (-not (Test-Path $BackendExe -PathType Leaf)) { throw "backend binary not found: $BackendExe" }
+Copy-Item $BackendExe (Join-Path $backendDir 'aidbquery-backend.exe')
+$exeMb = [math]::Round((Get-Item $BackendExe).Length / 1MB, 1)
+Write-Host "  backend OK ($exeMb MB)"
 
 # ---------------------------------------------------------------------------
-Write-Step "4/5 Download + verify + extract Electron"
+Write-Step "2/4 Browser sign-in sidecar (login.mjs + playwright-core)"
+# ---------------------------------------------------------------------------
+# Installed into a staging copy so the source tree is never touched.
+# playwright-core drives the system Edge; no browser is downloaded.
+$sidecarDir = Join-Path $backendDir 'sidecar\aad-browser'
+New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
+foreach ($f in 'package.json', 'package-lock.json', 'login.mjs', 'totp.mjs') {
+  $src = Join-Path $SidecarSrc $f
+  if (-not (Test-Path $src -PathType Leaf)) { throw "sidecar source file missing: $src" }
+  Copy-Item $src (Join-Path $sidecarDir $f)
+}
+Push-Location $sidecarDir
+try {
+  npm ci --omit=dev --no-audit --no-fund
+  if ($LASTEXITCODE -ne 0) { throw "sidecar npm ci failed" }
+} finally {
+  Pop-Location
+}
+# Only package.json / *.mjs / node_modules ship; the lock file did its job.
+Remove-Item -Force (Join-Path $sidecarDir 'package-lock.json')
+if (-not (Test-Path (Join-Path $sidecarDir 'node_modules\playwright-core\package.json'))) {
+  throw "sidecar sanity check failed: playwright-core missing"
+}
+Write-Host "  sidecar OK"
+
+# ---------------------------------------------------------------------------
+Write-Step "3/4 Download + verify + extract Electron"
 # ---------------------------------------------------------------------------
 $electronUrl = "https://github.com/electron/electron/releases/download/v$ElectronVersion/electron-v$ElectronVersion-win32-x64.zip"
 $electronZip = Join-Path $downloads "electron-v$ElectronVersion-win32-x64.zip"
@@ -112,32 +139,7 @@ Expand-Archive -Path $electronZip -DestinationPath $electronDir -Force
 if (-not (Test-Path (Join-Path $electronDir 'electron.exe'))) { throw "electron.exe missing after extract" }
 
 # ---------------------------------------------------------------------------
-Write-Step "4b/5 Trim runtime (debug symbols / stdlib test suite / dev tools)"
-# ---------------------------------------------------------------------------
-function Get-DirSizeMb($dir) {
-  [math]::Round((Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
-}
-$sizeBefore = Get-DirSizeMb $runtimeDir
-# Never imported by the FastAPI backend or Electron:
-#   - Lib/test: the CPython standard-library test suite
-#   - idlelib / turtledemo / Tools: desktop dev tools
-#   - *.pdb / *.lib: MSVC debug symbols and import libs
-#   - Scripts/: python-dir exe shims (we always call python -m ...)
-foreach ($t in @(
-    (Join-Path $runtimeDir 'python\Lib\test'),
-    (Join-Path $runtimeDir 'python\Lib\idlelib'),
-    (Join-Path $runtimeDir 'python\Lib\turtledemo'),
-    (Join-Path $runtimeDir 'python\Tools'),
-    (Join-Path $runtimeDir 'python\Scripts')
-  )) {
-  if (Test-Path $t) { Remove-Item -Recurse -Force $t }
-}
-Get-ChildItem -Path $runtimeDir -Recurse -File -Include *.pdb, *.lib | Remove-Item -Force
-$sizeAfter = Get-DirSizeMb $runtimeDir
-Write-Host ("  trimmed: {0} MB -> {1} MB" -f $sizeBefore, $sizeAfter)
-
-# ---------------------------------------------------------------------------
-Write-Step "5/5 Assemble + pack npm package"
+Write-Step "4/4 Assemble + pack npm package"
 # ---------------------------------------------------------------------------
 $pkgDir = Join-Path $OutDir 'package'
 New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
@@ -145,7 +147,7 @@ $pkgJson = @"
 {
   "name": "aidbquery-runtime-win32-x64",
   "version": "$RuntimePkgVersion",
-  "description": "Portable runtime (CPython 3.12 + backend site-packages + Electron) for the aidbquery desktop app on Windows x64",
+  "description": "Runtime (Rust backend + browser sign-in sidecar + Electron) for the aidbquery desktop app on Windows x64",
   "license": "UNLICENSED",
   "repository": {
     "type": "git",
@@ -159,6 +161,8 @@ $pkgJson = @"
 }
 "@
 Set-Content -Path (Join-Path $pkgDir 'package.json') -Value $pkgJson -Encoding ASCII
+# The runtime package README (bilingual) is kept as a file in the repo.
+Copy-Item (Join-Path $repoRoot 'desktop\runtime-package\README.md') (Join-Path $pkgDir 'README.md')
 Move-Item $runtimeDir (Join-Path $pkgDir 'runtime')
 
 Push-Location $pkgDir
@@ -171,5 +175,24 @@ try {
 
 $tgz = Join-Path $pkgDir "aidbquery-runtime-win32-x64-$RuntimePkgVersion.tgz"
 if (-not (Test-Path $tgz)) { throw "expected tarball not found: $tgz" }
+
+# Tarball sanity: npm's packlist rules must not have dropped anything we need
+# (e.g. the sidecar's nested node_modules), and no Python may sneak in.
+$entries = tar -tzf $tgz
+if ($LASTEXITCODE -ne 0) { throw "cannot list $tgz" }
+foreach ($must in @(
+    'package/runtime/backend/aidbquery-backend.exe',
+    'package/runtime/backend/sidecar/aad-browser/package.json',
+    'package/runtime/backend/sidecar/aad-browser/login.mjs',
+    'package/runtime/backend/sidecar/aad-browser/totp.mjs',
+    'package/runtime/backend/sidecar/aad-browser/node_modules/playwright-core/package.json',
+    'package/runtime/electron/electron.exe'
+  )) {
+  if ($entries -notcontains $must) { throw "tarball sanity check failed: $must missing" }
+}
+$py = $entries | Where-Object { $_ -match '(?i)(^|/)(python[^/]*\.exe|site-packages)(/|$)' }
+if ($py) { throw "tarball must not contain Python: $($py | Select-Object -First 3)" }
+Write-Host "  tarball contents OK"
+
 $sizeMb = [math]::Round((Get-Item $tgz).Length / 1MB, 1)
 Write-Host "`n=== DONE: $tgz ($sizeMb MB) ===" -ForegroundColor Green

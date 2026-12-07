@@ -1,8 +1,8 @@
 'use strict';
 
-// Backend (FastAPI/uvicorn) process management shared by the CLI and the
-// Electron main process. The backend is run as plain Python from the bundled
-// runtime — no PyInstaller, no exe artifacts.
+// Backend process management shared by the CLI and the Electron main process.
+// The backend is the Rust binary `aidbquery-backend(.exe)` shipped in the
+// runtime package (runtime/backend/).
 
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -31,28 +31,49 @@ async function pickPort() {
   throw new Error(`端口 ${DEFAULT_PORT}-${PORT_SCAN_MAX} 均被占用，无法启动后端`);
 }
 
-function startBackend({ pythonExe, backendDir, sitePackages, port, dataDir }) {
-  fs.mkdirSync(dataDir, { recursive: true });
-  const pidFile = path.join(dataDir, 'backend.pid');
+// Node executable the backend uses to run the browser sign-in sidecar
+// (login.mjs). Returns the extra env entries to hand to the backend.
+//   - explicit AIDBQUERY_NODE in the environment always wins;
+//   - plain Node (the `adq` CLI): process.execPath is node.exe;
+//   - Electron main process: prefer the real node.exe of the `adq` CLI that
+//     spawned us (AIDB_LAUNCHER_NODE); only when that is unavailable fall
+//     back to electron.exe + ELECTRON_RUN_AS_NODE=1. That variable is set on
+//     the backend's env only (never on the Electron process itself); the
+//     backend's only child is the sidecar, so it is harmless there.
+function nodeEnvForSidecar() {
+  if (process.env.AIDBQUERY_NODE) return { AIDBQUERY_NODE: process.env.AIDBQUERY_NODE };
+  if (!process.versions.electron) return { AIDBQUERY_NODE: process.execPath };
+  const launcherNode = process.env.AIDB_LAUNCHER_NODE;
+  if (launcherNode && fs.existsSync(launcherNode)) return { AIDBQUERY_NODE: launcherNode };
+  return { AIDBQUERY_NODE: process.execPath, ELECTRON_RUN_AS_NODE: '1' };
+}
 
-  const env = {
+function backendEnv(dataDir) {
+  return {
     ...process.env,
-    // site-packages resolved BEFORE the stdlib is fine: stdlib paths stay
-    // ahead via the interpreter defaults; PYTHONPATH only adds ours.
-    PYTHONPATH: sitePackages,
     DATA_DIR: dataDir,
     // Same origins as the stock backend default: the Electron main process
     // rewrites the request Origin header to http://localhost:5173.
     CORS_ORIGINS: 'http://localhost:5173,http://127.0.0.1:5173',
-    PYTHONUNBUFFERED: '1',
-    PYTHONDONTWRITEBYTECODE: '1',
+    RUST_LOG: process.env.RUST_LOG || 'info',
+    ...nodeEnvForSidecar(),
   };
+}
+
+function startBackend({ backendExe, port, dataDir }) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const pidFile = path.join(dataDir, 'backend.pid');
 
   // Bind to 127.0.0.1 only: no Windows Firewall prompt, not reachable from LAN.
   const proc = spawn(
-    pythonExe,
-    ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(port)],
-    { cwd: backendDir, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    backendExe,
+    ['--host', '127.0.0.1', '--port', String(port)],
+    {
+      cwd: path.dirname(backendExe),
+      env: backendEnv(dataDir),
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
   );
 
   fs.writeFileSync(pidFile, String(proc.pid), 'utf8');
@@ -101,8 +122,8 @@ function waitForBackend(port, { retries = HEALTH_RETRIES, delayMs = HEALTH_DELAY
   });
 }
 
-// Kill the whole process tree. Plain `python -m uvicorn` runs as a single
-// process, but taskkill /T is the proven belt-and-braces on Windows.
+// Kill the whole process tree: taskkill /T also takes down a running
+// browser sign-in sidecar (node + Edge) spawned by the backend.
 function stopBackend({ proc, pidFile }) {
   let pid = null;
   if (pidFile) {
@@ -137,4 +158,13 @@ function stopBackend({ proc, pidFile }) {
   }
 }
 
-module.exports = { isPortFree, pickPort, startBackend, pipeBackendLogs, waitForBackend, stopBackend };
+module.exports = {
+  isPortFree,
+  pickPort,
+  nodeEnvForSidecar,
+  backendEnv,
+  startBackend,
+  pipeBackendLogs,
+  waitForBackend,
+  stopBackend,
+};

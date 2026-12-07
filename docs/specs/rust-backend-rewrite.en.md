@@ -826,3 +826,14 @@ A harness under `backend-rs/parity/`, written in Python to reuse httpx:
 ## 20. Implementation Log
 
 (Appended per milestone during implementation.)
+
+### 20.1 M1–M7: full port and cutover (version 0.2.0-rust.1)
+
+- `backend-rs/` ports every route, the SQLite stores, the PostgreSQL pools, the WSS tunnel, the LLM/GenAI Hub clients and the agent stream. Browser auto-login is implemented by a Node sidecar (`backend-rs/sidecar/aad-browser/`).
+- The runtime package (M7) contains only the Rust executable and the sidecar; CPython is no longer bundled. npm publishes the preview `0.2.0-rust.1` under the `next` dist-tag.
+- Known differences are listed in [backend-rs/COMPAT.en.md](../../backend-rs/COMPAT.en.md).
+- Verification:
+  - `cargo test`: 60 unit/integration tests pass (including every `test_genaihub.py` case except TOTP).
+  - The Python and Rust backends were run side by side on copies of the same `DATA_DIR` and their responses compared byte for byte: SQLite-backed endpoints, metadata/table-data/query/autocomplete/connection-test endpoints against real PostgreSQL, and 404/405/307/422 responses. The only differences are those listed in COMPAT.
+  - `/nl-query-stream` ran end to end on the Rust backend with a real LLM (agent loop, SQL execution, conversation persistence). GenAI Hub status, model list and connection test were verified.
+- Not verified: the real Entra login flow of the browser auto-login sidecar.
