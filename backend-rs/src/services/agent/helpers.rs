@@ -260,6 +260,31 @@ pub fn with_run_context(
     out
 }
 
+/// Truncate older `role=tool` results to `max_chars` (the newest `keep_recent`
+/// stay intact). Returns `(messages truncated, chars removed)`.
+pub fn compress_old_tool_results(messages: &mut [Value], keep_recent: usize, max_chars: usize) -> (usize, usize) {
+    let tool_idx: Vec<usize> =
+        messages.iter().enumerate().filter(|(_, m)| m.role() == Some("tool")).map(|(i, _)| i).collect();
+    let older = tool_idx.len().saturating_sub(keep_recent);
+    let (mut count, mut saved) = (0, 0);
+    for &i in &tool_idx[..older] {
+        let Some(Value::String(content)) = messages[i].get("content") else { continue };
+        let len = py_len(content);
+        if len <= max_chars {
+            continue;
+        }
+        let cut = len - max_chars;
+        let text = format!(
+            "{}…[truncated {cut} chars; the SQL is listed in the run ledger, re-run it if the detail is needed]",
+            py_head(content, max_chars)
+        );
+        messages[i]["content"] = Value::String(text);
+        count += 1;
+        saved += cut;
+    }
+    (count, saved)
+}
+
 /// Drop leaked tool-call control markup from model text.
 pub fn strip_tool_markup(text: &str) -> String {
     if text.is_empty() {
@@ -322,6 +347,26 @@ pub fn detect_bad_round(content: &str, question: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compress_tool_results() {
+        let long = "字".repeat(2500);
+        let mut m = vec![
+            json!({"role": "system", "content": long}),
+            json!({"role": "tool", "content": long}),
+            json!({"role": "tool", "content": "short"}),
+            json!({"role": "tool", "content": long}),
+            json!({"role": "tool", "content": long}),
+        ];
+        assert_eq!(compress_old_tool_results(&mut m, 2, 2000), (1, 500));
+        let first = m[1]["content"].as_str().unwrap();
+        assert!(first.starts_with(&"字".repeat(2000)));
+        assert!(first.ends_with("…[truncated 500 chars; the SQL is listed in the run ledger, re-run it if the detail is needed]"));
+        assert_eq!(m[0]["content"].as_str().unwrap(), long);
+        assert_eq!(m[2]["content"], "short");
+        assert_eq!(m[3]["content"].as_str().unwrap(), long);
+        assert_eq!(m[4]["content"].as_str().unwrap(), long);
+    }
 
     fn msgs(roles: &[&str]) -> Vec<Value> {
         roles.iter().enumerate().map(|(i, r)| json!({"role": r, "content": i.to_string()})).collect()

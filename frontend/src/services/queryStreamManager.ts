@@ -40,6 +40,15 @@ export interface StreamBlock {
   totalRows?: number;
 }
 
+/** Transient GenAI Hub quota wait shown in the status bar (not persisted). */
+export interface RateLimitWait {
+  reason: '429' | 'pacing';
+  attempt: number;
+  maxAttempts: number;
+  /** Epoch ms when the wait ends. */
+  until: number;
+}
+
 export interface StreamScopeTag {
   key: string;
   text: string;
@@ -62,6 +71,7 @@ export interface QueryStream {
   error: string | null;
   startedAt: number;
   elapsed: number;
+  rateLimitWait: RateLimitWait | null;
 }
 
 export function isActivePhase(phase: StreamPhase): boolean {
@@ -130,6 +140,7 @@ class QueryStreamManager {
       error: null,
       startedAt: Date.now(),
       elapsed: 0,
+      rateLimitWait: null,
     };
     this.streams = [...this.streams, stream];
     this.emit();
@@ -163,7 +174,7 @@ class QueryStreamManager {
     this.controllers.get(uid)?.abort();
     this.flushThink(uid);
     this.stopFlushTimer(uid);
-    this.patch(uid, () => ({ phase: 'stopped' }));
+    this.patch(uid, () => ({ phase: 'stopped', rateLimitWait: null }));
   }
 
   /**
@@ -211,7 +222,22 @@ class QueryStreamManager {
     // Any event proves the stream is alive — make sure the elapsed ticker is
     // running (it self-stops when no stream is active).
     this.ensureTicker();
+    if (event.type !== 'status' && event.type !== 'conversation') {
+      this.clearRateLimitWait(uid);
+    }
     switch (event.type) {
+      case 'status':
+        if (event.kind === 'rate_limit_wait') {
+          this.patch(uid, () => ({
+            rateLimitWait: {
+              reason: event.reason === 'pacing' ? 'pacing' : '429',
+              attempt: event.attempt ?? 0,
+              maxAttempts: event.max_attempts ?? 0,
+              until: Date.now() + (event.wait_sec ?? 0) * 1000,
+            },
+          }));
+        }
+        break;
       case 'conversation': {
         const convId = event.conversation_id ?? null;
         this.patch(uid, () => ({ conversationId: convId }));
@@ -278,6 +304,12 @@ class QueryStreamManager {
     }
   }
 
+  private clearRateLimitWait(uid: number): void {
+    if (this.streams.some((q) => q.uid === uid && q.rateLimitWait)) {
+      this.patch(uid, () => ({ rateLimitWait: null }));
+    }
+  }
+
   /** Transport-level error (HTTP error, premature close, watchdog, network). */
   private fail(uid: number, msg: string): void {
     this.flushThink(uid);
@@ -293,7 +325,9 @@ class QueryStreamManager {
     // Belt & braces: if the client reports completion while the stream was
     // never `done`/`error`/`stopped`, surface it instead of a silent stop.
     this.patch(uid, (q) =>
-      isActivePhase(q.phase) ? { phase: 'error', error: q.error ?? '连接在查询完成前中断' } : {},
+      isActivePhase(q.phase)
+        ? { phase: 'error', error: q.error ?? '连接在查询完成前中断', rateLimitWait: null }
+        : { rateLimitWait: null },
     );
     const cb = this.onSettled.get(uid);
     this.onSettled.delete(uid);

@@ -5,7 +5,7 @@
 //! + static Bearer key, params untouched). `genaihub` configs get an Entra ID token,
 //! gateway routing and parameter rewrites.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -15,6 +15,11 @@ use crate::json::{self, dumps};
 use crate::services::genaihub::GenaiHubState;
 use crate::services::genaihub::environments::{get_env, tls_verify};
 use crate::services::genaihub::errors::{GenaihubAuthError, HubError};
+use crate::services::genaihub::rate_limiter::{
+    MAX_RETRIES, MAX_SINGLE_WAIT_SEC, QuotaCtx, QuotaFailure, Reservation, WaitInfo, backoff_secs, estimate_tokens,
+    is_monthly_exhausted, ratelimit_remaining, request_id, tier_limits, wait_from_body, wait_from_headers,
+};
+use crate::services::genaihub::token_manager::key_of;
 use crate::util::pystr::{py_head, py_strip};
 use crate::util::pyval::{py_str, py_truthy};
 
@@ -159,9 +164,21 @@ enum Inner {
 pub struct ChatResponse {
     pub status: u16,
     inner: Inner,
+    /// Set when a GenAI Hub 429 was returned after retries were exhausted or refused.
+    pub quota: Option<QuotaFailure>,
+    /// Pacing record of a successful GenAI Hub call, to be settled with the real usage.
+    pub reservation: Option<Reservation>,
 }
 
 impl ChatResponse {
+    fn live(status: u16, resp: reqwest::Response) -> Self {
+        Self { status, inner: Inner::Live(resp), quota: None, reservation: None }
+    }
+
+    fn read(status: u16, bytes: Bytes, quota: Option<QuotaFailure>) -> Self {
+        Self { status, inner: Inner::Read(bytes), quota, reservation: None }
+    }
+
     /// Read the whole body (`await resp.aread()`).
     pub async fn bytes(self) -> Result<Bytes, ChatError> {
         match self.inner {
@@ -237,26 +254,86 @@ fn split_complete_lines(buf: &mut Vec<u8>) -> Vec<String> {
     out
 }
 
-/// POST a chat request. GenAI Hub only: a 401 drops the cached access token and
-/// retries once; a 400 about an unsupported `temperature` retries once without it.
+/// POST a chat request with a fresh per-call wait budget and no progress reporting.
 pub async fn send_chat(
     hub: &GenaiHubState,
     client: &reqwest::Client,
     cfg: &Map<String, Value>,
     body: &Value,
 ) -> Result<ChatResponse, ChatError> {
+    send_chat_ctx(hub, client, cfg, body, &mut QuotaCtx::default()).await
+}
+
+/// Hold the request until the tier's sliding window has room, within the query's wait budget.
+async fn pace(hub: &GenaiHubState, key: &str, rpm: u64, tpm: u64, tokens: u64, ctx: &mut QuotaCtx) -> Reservation {
+    loop {
+        match hub.limiter.try_acquire(key, rpm, tpm, tokens, Instant::now()) {
+            Ok(r) => return r,
+            Err(wait) => {
+                let secs = wait.as_secs_f64() + 0.05;
+                if secs > ctx.remaining_sec {
+                    tracing::info!("genaihub stage=pacing_skip wait_ms={} budget_ms={}", (secs * 1000.0) as u64, (ctx.remaining_sec * 1000.0) as u64);
+                    return hub.limiter.force(key, tokens, Instant::now());
+                }
+                tracing::info!("genaihub stage=pacing wait_ms={} est_tokens={}", (secs * 1000.0) as u64, tokens);
+                let info = WaitInfo { attempt: 0, max_attempts: MAX_RETRIES, wait_sec: secs.ceil() as u64, reason: "pacing" };
+                ctx.wait(secs, info).await;
+            }
+        }
+    }
+}
+
+fn completion_reserve(payload: &Value) -> u64 {
+    ["max_completion_tokens", "max_tokens"]
+        .iter()
+        .find_map(|k| payload.get(*k).and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+/// POST a chat request. GenAI Hub only: a 401 drops the cached access token and
+/// retries once; a 400 about an unsupported `temperature` retries once without it;
+/// requests are paced by the configured quota tier and a 429 is retried after the
+/// gateway's suggested wait (§4.1–§4.2 of docs/specs/genaihub-quota-429.en.md).
+pub async fn send_chat_ctx(
+    hub: &GenaiHubState,
+    client: &reqwest::Client,
+    cfg: &Map<String, Value>,
+    body: &Value,
+    ctx: &mut QuotaCtx,
+) -> Result<ChatResponse, ChatError> {
+    let genaihub = is_genaihub(cfg);
+    let limits = if genaihub { tier_limits(cfg) } else { None };
+    let quota_key = key_of(cfg);
     let mut retried_auth = false;
     let mut retried_param = false;
+    let mut retries_429 = 0u32;
     loop {
         let (url, headers, payload) = build_chat_request(hub, cfg, body).await?;
+        let payload_text = dumps(&payload, json::RESPONSE);
+        let reservation = match limits {
+            Some((_, rpm, tpm)) => {
+                let reserve = completion_reserve(&payload);
+                let est = estimate_tokens(&payload_text, reserve);
+                let mut r = pace(hub, &quota_key, rpm, tpm, est, ctx).await;
+                r.prompt = est.saturating_sub(reserve.min(1024));
+                Some(r)
+            }
+            None => None,
+        };
         let mut req = client.post(&url);
         for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req.body(dumps(&payload, json::RESPONSE)).send().await?;
+        let resp = req.body(payload_text).send().await?;
         let status = resp.status().as_u16();
-        if !is_genaihub(cfg) {
-            return Ok(ChatResponse { status, inner: Inner::Live(resp) });
+        if !genaihub {
+            return Ok(ChatResponse::live(status, resp));
+        }
+        if status != 200 {
+            // A rejected request did not consume tokens.
+            if let Some(r) = &reservation {
+                hub.limiter.settle(r, 0);
+            }
         }
         if status == 401 && !retried_auth {
             retried_auth = true;
@@ -271,14 +348,90 @@ pub async fn send_chat(
                 retried_param = true;
                 continue;
             }
-            return Ok(ChatResponse { status, inner: Inner::Read(bytes) });
+            return Ok(ChatResponse::read(status, bytes, None));
         }
-        return Ok(ChatResponse { status, inner: Inner::Live(resp) });
+        if status == 429 {
+            let request_id = request_id(resp.headers());
+            let remaining = ratelimit_remaining(resp.headers());
+            let from_header = wait_from_headers(resp.headers());
+            let bytes = resp.bytes().await?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let monthly = is_monthly_exhausted(&text);
+            let (parsed, source) = match (from_header, wait_from_body(&text)) {
+                (Some((s, _)), _) => (s, "header"),
+                (None, Some(s)) => (s, "body"),
+                (None, None) => (backoff_secs(retries_429 + 1), "backoff"),
+            };
+            let jitter: f64 = rand::random::<f64>() * ctx.sleep_scale.min(1.0);
+            let wait = (parsed + jitter).clamp(1.0, MAX_SINGLE_WAIT_SEC);
+            let retry = retries_429 < MAX_RETRIES && !monthly && parsed <= MAX_SINGLE_WAIT_SEC && wait <= ctx.remaining_sec;
+            tracing::warn!(
+                "genaihub stage=llm_429 attempt={} wait_ms={} source={} retry={} monthly={} request_id={} ratelimit_remaining=[{}]",
+                retries_429 + 1,
+                (wait * 1000.0) as u64,
+                source,
+                retry,
+                monthly,
+                request_id.as_deref().unwrap_or("-"),
+                remaining
+            );
+            if !retry {
+                let failure = QuotaFailure { retries: retries_429, waited_sec: ctx.waited_sec, request_id, monthly };
+                return Ok(ChatResponse::read(status, bytes, Some(failure)));
+            }
+            retries_429 += 1;
+            let info = WaitInfo { attempt: retries_429, max_attempts: MAX_RETRIES, wait_sec: wait.ceil() as u64, reason: "429" };
+            ctx.wait(wait, info).await;
+            continue;
+        }
+        let mut out = ChatResponse::live(status, resp);
+        if status == 200 {
+            out.reservation = reservation;
+        }
+        return Ok(out);
     }
+}
+
+/// Friendly GenAI Hub 429 message (§4.5).
+fn quota_message(cfg: &Map<String, Value>, detail: &str, quota: Option<&QuotaFailure>) -> String {
+    let mut s = match tier_limits(cfg) {
+        Some((name, _, tpm)) => format!("GenAI Hub 配额限流（429，当前配置 tier：{name}，{} token/分钟）。", group_thousands(tpm)),
+        None => "GenAI Hub 配额限流（429，未启用客户端限速）。".to_string(),
+    };
+    if let Some(q) = quota.filter(|q| q.retries > 0) {
+        s += &format!("已重试 {} 次、共等待 {} 秒仍失败。", q.retries, q.waited_sec.round() as u64);
+    }
+    if quota.is_some_and(|q| q.monthly) || is_monthly_exhausted(detail) {
+        s += "本月 token 额度可能已用尽，等待无法恢复：请在 Backstage 查看用量，申请更高 tier 或配额评审。";
+    } else {
+        s += "建议：稍后再试；减少所选数据库或表以缩小 schema；在 Backstage 查看 tier，申请更高 tier 或配额评审。";
+    }
+    s += &format!("网关原文：{detail}");
+    if let Some(id) = quota.and_then(|q| q.request_id.as_deref()) {
+        s += &format!("（request-id: {id}）");
+    }
+    s
+}
+
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Human-readable error for a non-200 response.
 pub fn error_detail(cfg: &Map<String, Value>, status: u16, body: &[u8]) -> String {
+    error_detail_q(cfg, status, body, None)
+}
+
+/// [`error_detail`] with the 429 retry outcome of [`send_chat_ctx`].
+pub fn error_detail_q(cfg: &Map<String, Value>, status: u16, body: &[u8], quota: Option<&QuotaFailure>) -> String {
     let detail = match serde_json::from_slice::<Value>(body) {
         Ok(data) => {
             let err = match &data {
@@ -311,6 +464,9 @@ pub fn error_detail(cfg: &Map<String, Value>, status: u16, body: &[u8]) -> Strin
     }
     if status == 401 {
         return format!("GenAI Hub token 无效（已自动刷新重试仍失败），请在 AI 配置页重新登录：{detail}");
+    }
+    if status == 429 {
+        return quota_message(cfg, &detail, quota);
     }
     detail
 }
@@ -372,6 +528,24 @@ mod tests {
         assert_eq!(error_detail(&gh, 410, b"gone"), "该模型已下线：gone");
         assert!(error_detail(&gh, 401, b"no").starts_with("GenAI Hub token 无效"));
         assert_eq!(error_detail(&gh, 500, b"x"), "x");
+    }
+
+    #[test]
+    fn quota_error_detail() {
+        let mut gh = Map::new();
+        gh.insert("provider".into(), Value::String("genaihub".into()));
+        let body = br#"{"error":{"message":"Token limit is exceeded. Try again in 33 seconds."}}"#;
+        let q = QuotaFailure { retries: 3, waited_sec: 41.6, request_id: Some("rid-1".into()), monthly: false };
+        let msg = error_detail_q(&gh, 429, body, Some(&q));
+        assert!(msg.starts_with("GenAI Hub 配额限流（429，当前配置 tier：DEFAULT，25,000 token/分钟）。已重试 3 次、共等待 42 秒仍失败。建议"), "{msg}");
+        assert!(msg.ends_with("网关原文：Token limit is exceeded. Try again in 33 seconds.（request-id: rid-1）"), "{msg}");
+        let monthly = error_detail(&gh, 429, br#"{"error":{"message":"Monthly quota exhausted"}}"#);
+        assert!(monthly.contains("本月 token 额度"), "{monthly}");
+        gh.insert("genaihub_tier".into(), Value::String("OFF".into()));
+        assert!(error_detail(&gh, 429, b"x").contains("未启用客户端限速"));
+        let mut oa = Map::new();
+        oa.insert("provider".into(), Value::String("openai_compatible".into()));
+        assert_eq!(error_detail(&oa, 429, b"slow down"), "slow down");
     }
 
     #[test]

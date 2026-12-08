@@ -241,6 +241,7 @@ pub async fn init_db() -> anyhow::Result<()> {
             "ALTER TABLE llm_configs ADD COLUMN aad_username TEXT",
             "ALTER TABLE llm_configs ADD COLUMN aad_password TEXT",
             "ALTER TABLE llm_configs ADD COLUMN aad_totp_secret TEXT",
+            "ALTER TABLE llm_configs ADD COLUMN genaihub_tier TEXT",
         ] {
             let _ = c.execute(stmt, []);
         }
@@ -462,7 +463,7 @@ pub mod llm_configs {
             let v = if truthy(data.get(f)) { json!(crypto::encrypt(&s(&data, f))) } else { Value::Null };
             data.insert(f.into(), v);
         }
-        for f in ["provider", "genaihub_env", "auth_mode", "aad_username"] {
+        for f in ["provider", "genaihub_env", "auth_mode", "aad_username", "genaihub_tier"] {
             data.entry(f.to_string()).or_insert(Value::Null);
         }
         if !truthy(data.get("provider")) {
@@ -475,13 +476,15 @@ pub mod llm_configs {
             let (sql, params) = named(
                 "INSERT INTO llm_configs
                        (name, api_base, api_key, model, temperature, max_tokens, is_default,
-                        provider, genaihub_env, auth_mode, aad_username, aad_password, aad_totp_secret)
+                        provider, genaihub_env, auth_mode, aad_username, aad_password, aad_totp_secret,
+                        genaihub_tier)
                        VALUES (:name, :api_base, :api_key, :model, :temperature, :max_tokens, :is_default,
-                        :provider, :genaihub_env, :auth_mode, :aad_username, :aad_password, :aad_totp_secret)",
+                        :provider, :genaihub_env, :auth_mode, :aad_username, :aad_password, :aad_totp_secret,
+                        :genaihub_tier)",
                 &data,
                 &[
                     "name", "api_base", "api_key", "model", "temperature", "max_tokens", "is_default", "provider",
-                    "genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret",
+                    "genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret", "genaihub_tier",
                 ],
             );
             exec(c, &sql, &params)?;
@@ -530,13 +533,14 @@ pub mod llm_configs {
                        max_tokens=:max_tokens, is_default=:is_default,
                        provider=:provider, genaihub_env=:genaihub_env, auth_mode=:auth_mode,
                        aad_username=:aad_username, aad_password=:aad_password,
-                       aad_totp_secret=:aad_totp_secret,
+                       aad_totp_secret=:aad_totp_secret, genaihub_tier=:genaihub_tier,
                        updated_at=datetime('now')
                        WHERE id=:id",
                 &merged,
                 &[
                     "name", "api_base", "api_key", "model", "temperature", "max_tokens", "is_default", "provider",
-                    "genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret", "id",
+                    "genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret", "genaihub_tier",
+                    "id",
                 ],
             );
             exec(c, &sql, &params)?;

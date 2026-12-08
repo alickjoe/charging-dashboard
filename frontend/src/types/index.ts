@@ -149,7 +149,11 @@ export interface LLMConfig {
   auth_mode: GenaihubAuthMode | null;
   aad_username: string | null;
   has_totp_secret: boolean;
+  genaihub_tier: GenaihubTier | null;
 }
+
+/** GenAI Hub quota tier used for client-side pacing; OFF = retry on 429 only. */
+export type GenaihubTier = 'DEFAULT' | 'TIER_1' | 'TIER_2' | 'TIER_3' | 'TIER_4' | 'TIER_5' | 'OFF';
 
 export interface LLMConfigFormData {
   name: string;
@@ -166,6 +170,7 @@ export interface LLMConfigFormData {
   aad_password?: string;
   aad_totp_secret?: string;
   clear_totp_secret?: boolean;
+  genaihub_tier?: GenaihubTier;
 }
 
 export interface GenaihubEnvironment {
@@ -220,7 +225,7 @@ export interface NLQueryResponse {
   cannot_answer?: string;
 }
 
-export type SSEEventType = 'conversation' | 'think' | 'sql' | 'result' | 'error' | 'done';
+export type SSEEventType = 'conversation' | 'think' | 'sql' | 'result' | 'error' | 'done' | 'status';
 
 export interface SSEEvent {
   type: SSEEventType;
@@ -231,6 +236,12 @@ export interface SSEEvent {
   total_rows?: number;
   llm_time_ms?: number;
   conversation_id?: number;
+  /** `status` events: GenAI Hub quota wait (`kind` = "rate_limit_wait"). */
+  kind?: string;
+  reason?: '429' | 'pacing';
+  wait_sec?: number;
+  attempt?: number;
+  max_attempts?: number;
 }
 
 // ─── Conversations ─────────────────────────────────────────────

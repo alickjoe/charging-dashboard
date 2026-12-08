@@ -9,7 +9,17 @@ import {
 } from '../api/llm';
 import type { AIQuerySettingsUpdate, AIQuerySettingsValues } from '../api/llm';
 import LLMConfigCard from '../components/LLMConfigCard';
-import type { GenaihubModel, LLMConfig, LLMConfigFormData } from '../types';
+import type { GenaihubModel, GenaihubTier, LLMConfig, LLMConfigFormData } from '../types';
+
+// Mirrors backend-rs services/genaihub/rate_limiter.rs TIERS.
+const GENAIHUB_TIERS: { value: GenaihubTier; rpm: number; tpm: number }[] = [
+  { value: 'DEFAULT', rpm: 100, tpm: 25_000 },
+  { value: 'TIER_1', rpm: 200, tpm: 50_000 },
+  { value: 'TIER_2', rpm: 300, tpm: 100_000 },
+  { value: 'TIER_3', rpm: 500, tpm: 200_000 },
+  { value: 'TIER_4', rpm: 500, tpm: 200_000 },
+  { value: 'TIER_5', rpm: 500, tpm: 200_000 },
+];
 import { useTranslation } from 'react-i18next';
 import { useToast } from '../components/Toast';
 
@@ -106,6 +116,7 @@ export default function LLMConfigPage() {
     form.setFieldsValue({
       temperature: 0.1, max_tokens: 4096, is_default: false, model: 'gpt-4o',
       provider: 'openai_compatible', genaihub_env: 'qa', auth_mode: 'device_browser',
+      genaihub_tier: 'DEFAULT',
     });
     setModalOpen(true);
   };
@@ -129,6 +140,7 @@ export default function LLMConfigPage() {
       aad_password: '',
       aad_totp_secret: '',
       clear_totp_secret: false,
+      genaihub_tier: cfg.genaihub_tier ?? 'DEFAULT',
     });
     setModalOpen(true);
     if (cfg.provider === 'genaihub') {
@@ -177,7 +189,7 @@ export default function LLMConfigPage() {
         if (!payload.aad_password) delete payload.aad_password;
         if (!payload.aad_totp_secret) delete payload.aad_totp_secret;
       } else {
-        for (const k of ['genaihub_env', 'auth_mode', 'aad_username', 'aad_password', 'aad_totp_secret', 'clear_totp_secret'] as const) {
+        for (const k of ['genaihub_env', 'auth_mode', 'aad_username', 'aad_password', 'aad_totp_secret', 'clear_totp_secret', 'genaihub_tier'] as const) {
           delete payload[k];
         }
         if (editingConfig && !payload.api_key) delete payload.api_key;
@@ -480,6 +492,17 @@ export default function LLMConfigPage() {
                   ) : null}
                 </>
               ) : null}
+              <Form.Item name="genaihub_tier" label={t('llm.genaihub.tier')} extra={t('llm.genaihub.tierHint')}>
+                <Select
+                  options={[
+                    ...GENAIHUB_TIERS.map((x) => ({
+                      value: x.value,
+                      label: t('llm.genaihub.tierOption', { tier: x.value, rpm: x.rpm, tpm: x.tpm.toLocaleString() }),
+                    })),
+                    { value: 'OFF', label: t('llm.genaihub.tierOff') },
+                  ]}
+                />
+              </Form.Item>
               <Form.Item style={{ marginBottom: 12 }}>
                 <Button icon={<LoginOutlined />} loading={loggingIn} onClick={handleGenaihubLogin}>
                   {loggingIn ? t('llm.genaihub.loggingIn') : t('llm.genaihub.loginAndLoad')}

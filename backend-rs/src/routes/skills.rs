@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::app::SharedState;
 use crate::error::{ApiError, ApiResult, created, no_content, ok};
 use crate::routes::llm::{body_after_path, path_int};
-use crate::services::llm_client::{ChatError, error_detail, http_client, send_chat};
+use crate::services::llm_client::{ChatError, error_detail_q, http_client, send_chat};
 use crate::store::{Row, conversations, llm_configs, skills};
 use crate::util::pystr::py_strip;
 use crate::validate::{self, parse_body};
@@ -205,15 +205,16 @@ async fn enhance_prompt(State(state): State<SharedState>, body: Bytes) -> ApiRes
     let result = async {
         let resp = send_chat(&state.genaihub, &client, &llm_row, &req).await?;
         let status = resp.status;
-        Ok::<_, ChatError>((status, resp.bytes().await?))
+        let quota = resp.quota.clone();
+        Ok::<_, ChatError>((status, quota, resp.bytes().await?))
     }
     .await;
     match result {
-        Ok((status, bytes)) => {
+        Ok((status, quota, bytes)) => {
             if status != 200 {
                 return Err(ApiError::msg(
                     502,
-                    format!("LLM API 调用失败: {}", error_detail(&llm_row, status, &bytes)),
+                    format!("LLM API 调用失败: {}", error_detail_q(&llm_row, status, &bytes, quota.as_ref())),
                 ));
             }
             match extract_content(&bytes) {

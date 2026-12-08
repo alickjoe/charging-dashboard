@@ -21,7 +21,8 @@ use crate::json::{self as pj, dumps, float, round2};
 use crate::pg::PgValue;
 use crate::services::ai_query_settings::AiQuerySettings;
 use crate::services::db_explorer::{list_columns, list_schemas, list_tables};
-use crate::services::llm_client::{ChatError, error_detail, http_client, is_genaihub, send_chat};
+use crate::services::genaihub::rate_limiter::{QuotaCtx, WaitInfo, estimate_text_tokens};
+use crate::services::llm_client::{ChatError, error_detail_q, http_client, is_genaihub, send_chat_ctx};
 use crate::services::llm_service::{column_line, py_number};
 use crate::services::sql_validator::validate_sql;
 use crate::store;
@@ -29,9 +30,25 @@ use crate::util::pystr::{py_head, py_len, py_strip};
 use crate::util::pyval::{py_repr, py_str, py_truthy};
 
 pub use helpers::{
-    RunMemo, augment_sql_error, clip, detect_bad_round, rows_summary, run_context_text, sql_fingerprint,
-    strip_tool_markup, trim_history, with_run_context,
+    RunMemo, augment_sql_error, clip, compress_old_tool_results, detect_bad_round, rows_summary, run_context_text,
+    sql_fingerprint, strip_tool_markup, trim_history, with_run_context,
 };
+
+/// Appended to a fatal round error: the conversation is still saved (§4.7).
+const CONTEXT_KEPT_NOTE: &str = "（上下文已保留，可继续提问接着分析）";
+
+fn status_event(w: &WaitInfo) -> Value {
+    event(
+        "status",
+        vec![
+            ("kind", json!("rate_limit_wait")),
+            ("reason", json!(w.reason)),
+            ("wait_sec", json!(w.wait_sec)),
+            ("attempt", json!(w.attempt)),
+            ("max_attempts", json!(w.max_attempts)),
+        ],
+    )
+}
 use prompts::*;
 
 /// One selected connection: `{"connection_name": str, "schemas": [..]}`
@@ -333,6 +350,9 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
 
         let client = http_client(&llm_config, request_timeout_sec.max(0) as u64);
         let temperature = py_number(llm_config.get("temperature").cloned().unwrap_or_else(|| float(0.1)));
+        let genaihub = is_genaihub(&llm_config);
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<WaitInfo>();
+        let mut quota_ctx = QuotaCtx::new(Some(progress_tx));
 
         for round in 0..max_rounds {
             let elapsed_sec = started.elapsed().as_secs_f64();
@@ -378,8 +398,14 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
             let run_context = run_context_text(
                 &memo, round + 1, max_rounds, elapsed_sec, max_query_seconds, max_tool_calls, wrap_up_requested,
             );
-            let request_messages =
+            let mut request_messages =
                 with_run_context(&messages, max_history_messages, &run_context, Some(&question_message));
+            if genaihub {
+                let (trimmed, saved) = compress_old_tool_results(&mut request_messages, 2, 2000);
+                if trimmed > 0 {
+                    tracing::info!("[cid={}] stage=token_trim tool_msgs={} saved_chars={}", cid, trimmed, saved);
+                }
+            }
 
             let llm_start = Instant::now();
             tracing::info!(
@@ -397,12 +423,34 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
                 "tools": [tool_definition()],
                 "tool_choice": if wrap_up_requested { "none" } else { "auto" },
             });
-            let resp = match send_chat(&state.genaihub, &client, &llm_config, &body).await {
+            // Forward 429/pacing waits to the client while the request is pending.
+            let sent = {
+                let fut = send_chat_ctx(&state.genaihub, &client, &llm_config, &body, &mut quota_ctx);
+                tokio::pin!(fut);
+                loop {
+                    let step = tokio::select! {
+                        biased;
+                        Some(w) = progress_rx.recv() => Err(w),
+                        r = &mut fut => Ok(r),
+                    };
+                    match step {
+                        Ok(r) => break r,
+                        Err(w) => yield Ok(status_event(&w)),
+                    }
+                }
+            };
+            while let Ok(w) = progress_rx.try_recv() {
+                yield Ok(status_event(&w));
+            }
+            let resp = match sent {
                 Ok(r) => r,
                 Err(ChatError::Auth(auth_err)) => {
                     tracing::error!("[cid={}] stage=genaihub_auth code={}", cid, auth_err.code);
-                    yield Ok(error_event(format!("GenAI Hub 认证失败 [{}]: {}", auth_err.code, auth_err.message)));
-                    yield Ok(event("done", vec![("message", json!(""))]));
+                    yield Ok(error_event(format!(
+                        "GenAI Hub 认证失败 [{}]: {}{CONTEXT_KEPT_NOTE}",
+                        auth_err.code, auth_err.message
+                    )));
+                    yield Ok(done_event("", total_llm_time, &messages, max_history_messages));
                     return;
                 }
                 Err(e) => {
@@ -411,8 +459,10 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
                 }
             };
 
+            let reservation = resp.reservation.clone();
             if resp.status != 200 {
                 let status = resp.status;
+                let quota = resp.quota.clone();
                 let body = match resp.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -422,13 +472,15 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
                 };
                 tracing::error!("[cid={}] stage=llm_api status={} duration_ms={:.1}", cid, status, ms_since(llm_start));
                 let mut message = format!("LLM API 错误 ({status})");
-                if is_genaihub(&llm_config) {
-                    message.push_str(&format!(": {}", error_detail(&llm_config, status, &body)));
+                if genaihub {
+                    message.push_str(&format!(": {}", error_detail_q(&llm_config, status, &body, quota.as_ref())));
                 }
+                message.push_str(CONTEXT_KEPT_NOTE);
                 yield Ok(error_event(message));
-                yield Ok(event("done", vec![("message", json!(""))]));
+                yield Ok(done_event("", total_llm_time, &messages, max_history_messages));
                 return;
             }
+            let mut usage_tokens: Option<u64> = None;
 
             let mut accumulated_content = String::new();
             let mut accumulated_chars = 0usize;
@@ -462,6 +514,9 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
                         break;
                     }
                     let Ok(chunk) = serde_json::from_str::<Value>(data_str) else { continue };
+                    if let Some(total) = chunk.pointer("/usage/total_tokens").and_then(Value::as_u64) {
+                        usage_tokens = Some(total);
+                    }
                     let choice = match chunk.get("choices") {
                         Some(Value::Array(c)) if !c.is_empty() => c[0].clone(),
                         _ => continue,
@@ -528,6 +583,13 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
 
             let llm_time = round2(ms_since(llm_start));
             total_llm_time = round2(total_llm_time + llm_time);
+            if let Some(r) = &reservation {
+                let actual = usage_tokens.unwrap_or_else(|| {
+                    let args: String = tool_call_buf.iter().map(|b| b.arguments.as_str()).collect();
+                    r.prompt + estimate_text_tokens(&accumulated_content) + estimate_text_tokens(&args)
+                });
+                state.genaihub.limiter.settle(r, actual);
+            }
 
             if timed_out {
                 tracing::warn!(

@@ -10,7 +10,7 @@ use crate::app::AppState;
 use crate::json::{float, round2};
 use crate::pg::Pools;
 use crate::services::db_explorer::{list_columns, list_schemas, list_tables};
-use crate::services::llm_client::{ChatError, error_detail, http_client, send_chat};
+use crate::services::llm_client::{ChatError, error_detail_q, http_client, send_chat};
 use crate::services::sql_validator::validate_sql;
 use crate::util::pystr::py_strip;
 use crate::util::pyval::{py_str, py_truthy};
@@ -151,11 +151,12 @@ pub async fn execute_nl_query(
         Err(e) => return Err(NlError::Internal(e.to_string())),
     };
     let status = resp.status;
+    let quota = resp.quota.clone();
     let bytes = resp.bytes().await.map_err(|e| NlError::Internal(e.to_string()))?;
     let llm_time = llm_start.elapsed().as_secs_f64() * 1000.0;
 
     if status != 200 {
-        return Err(NlError::Runtime(format!("LLM API 调用失败 ({status}): {}", error_detail(llm_config, status, &bytes))));
+        return Err(NlError::Runtime(format!("LLM API 调用失败 ({status}): {}", error_detail_q(llm_config, status, &bytes, quota.as_ref()))));
     }
 
     // json.JSONDecodeError is a ValueError; missing keys are KeyError/TypeError (500).
