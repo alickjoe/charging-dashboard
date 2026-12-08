@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Row, Col, Modal, Form, Input, InputNumber, Switch, Button, Spin, Alert, Card, Space, Typography, Radio, AutoComplete, Tag, Checkbox } from 'antd';
+import { Row, Col, Modal, Form, Input, InputNumber, Switch, Button, Spin, Alert, Card, Space, Typography, Radio, Select, Tag, Checkbox } from 'antd';
 import { PlusOutlined, LoginOutlined } from '@ant-design/icons';
 import {
   fetchLLMConfigs, createLLMConfig, updateLLMConfig, fetchAIQuerySettings, updateAIQuerySettings,
@@ -42,6 +42,7 @@ export default function LLMConfigPage() {
   const [saving, setSaving] = useState(false);
   const [loggingIn, setLoggingIn] = useState(false);
   const [gaihModels, setGaihModels] = useState<GenaihubModel[]>([]);
+  const [modelSearch, setModelSearch] = useState('');
   const watchedProvider = Form.useWatch('provider', form);
   const watchedAuthMode = Form.useWatch('auth_mode', form);
   const watchedEnv = Form.useWatch('genaihub_env', form);
@@ -200,7 +201,7 @@ export default function LLMConfigPage() {
     }
   };
 
-  const modelOptions = gaihModels.map((m) => ({
+  const toModelOption = (m: GenaihubModel) => ({
     value: m.name,
     label: (
       <Space size={4}>
@@ -209,7 +210,33 @@ export default function LLMConfigPage() {
         {!m.supports_tools ? <Tag color="orange">{t('llm.genaihub.noTools')}</Tag> : null}
       </Space>
     ),
-  }));
+  });
+  // antd Select has no free-text input, so typed / saved names outside the catalog get a "Custom" group.
+  const catalogNames = new Set(gaihModels.map((m) => m.name));
+  const customValues: string[] = [];
+  const typed = modelSearch.trim();
+  if (typed && !catalogNames.has(typed)) customValues.push(typed);
+  if (watchedModel && !catalogNames.has(watchedModel) && watchedModel !== typed) customValues.push(watchedModel);
+  // Custom group goes last so Enter picks a catalog match first; it is the only option when nothing matches.
+  const modelOptions = [
+    { title: t('llm.genaihub.groupCloud'), options: gaihModels.filter((m) => !m.onprem && m.supports_tools).map(toModelOption) },
+    { title: t('llm.genaihub.groupCloudNoTools'), options: gaihModels.filter((m) => !m.onprem && !m.supports_tools).map(toModelOption) },
+    { title: t('llm.genaihub.groupOnprem'), options: gaihModels.filter((m) => m.onprem).map(toModelOption) },
+  ]
+    .filter((g) => g.options.length)
+    .map((g) => ({ label: `${g.title} (${g.options.length})`, title: g.title, options: g.options }) as {
+      label: string; title: string; options: { value: string; label: ReactNode }[];
+    });
+  if (customValues.length) {
+    modelOptions.push({
+      label: t('llm.genaihub.groupCustom'),
+      title: t('llm.genaihub.groupCustom'),
+      options: customValues.map((v) => ({
+        value: v,
+        label: v === typed ? t('llm.genaihub.useCustomModel', { name: v }) : v,
+      })),
+    });
+  }
   const selectedNoTools = gaihModels.find((m) => m.name === watchedModel)?.supports_tools === false;
   const envBaseUrl = gaihEnvs?.find((e) => e.key === watchedEnv)?.base_url;
 
@@ -479,10 +506,21 @@ export default function LLMConfigPage() {
                   },
                 ]}
               >
-                <AutoComplete
+                <Select
+                  showSearch
                   options={modelOptions}
                   placeholder="gaih-gpt-5-1"
-                  filterOption={(input, option) => String(option?.value ?? '').toLowerCase().includes(input.toLowerCase())}
+                  searchValue={modelSearch}
+                  onSearch={setModelSearch}
+                  onSelect={() => setModelSearch('')}
+                  onOpenChange={(open) => { if (!open) setModelSearch(''); }}
+                  filterOption={(input, option) => {
+                    // Match only the typed text against the model name (groups have no value).
+                    const value = option && 'value' in option ? String(option.value ?? '') : '';
+                    return value.toLowerCase().includes(input.trim().toLowerCase());
+                  }}
+                  notFoundContent={t('llm.genaihub.modelHint')}
+                  popupMatchSelectWidth
                 />
               </Form.Item>
               {selectedNoTools ? (
