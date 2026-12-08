@@ -61,7 +61,7 @@ Source: the Confluence page "GenAI Hub AI Gateway v2" and its 9 child pages, mai
 | Apply retry to OpenAI-compatible providers | **No**, GenAI Hub only |
 | Which backend to change | **Rust only** (Python stays as it is) |
 
-**Principle:** all new behaviour applies only to configs with `provider = genaihub`. The behaviour of `openai_compatible` configs stays byte-for-byte unchanged.
+**Principle:** all new behaviour in §4.1–§4.6 applies only to configs with `provider = genaihub`. The behaviour of `openai_compatible` configs stays byte-for-byte unchanged. The one exception is §4.7, which keeps the context after an interruption for all providers; the requester asked for it to be merged into this spec.
 
 ## 4. Design
 
@@ -179,7 +179,29 @@ Add bilingual i18n keys.
 
 The create, update and read endpoints (`routes/llm.rs`) accept and return `genaihub_tier`, validated against the allowed values. An invalid value returns 422. This is consistent with the existing `genaihub_env` validation.
 
-## 5. Change list
+### 4.7 Keep the conversation context after an interruption (all providers)
+
+**Symptom.** After a query stopped on a 429, the user sent "continue from where it stopped". The model answered that it had no earlier question or results.
+
+**Root cause.** This is not related to the Rust rewrite. The Python backend behaves identically, and the behaviour has existed since conversation history was introduced in 2026-06.
+
+- Each request takes only the `raw_messages` of the conversation's **latest** row as LLM history (`get_latest_raw_messages`).
+- On an LLM API error (non-200) or a GenAI Hub auth failure, the agent's `done` event carries no `conversation_messages`. The route therefore stores `raw_messages = "[]"`.
+- Partial saves after a client disconnect or internal error also store `"[]"`.
+- As a result, the next question loses **all** earlier context, not only the interrupted round. The database confirms this: conversation 39, row 234 has `raw_messages = []`.
+- Other interruptions already keep the context: stream timeout, budget exhausted, round limit, truncated output.
+
+**Fix.**
+
+1. **LLM API error and auth failure** (`agent/mod.rs`): the `done` event includes `conversation_messages` (`conversation_json(&messages, max_history_messages)`) and `llm_time_ms`, the same as the other early-exit paths.
+   - The error happens between rounds, before any assistant output of that round is appended. Every assistant `tool_calls` message is therefore already paired with its tool results, so the history is safe to persist.
+   - The error block gets the suffix "you can keep asking to continue the analysis".
+2. **Partial save** (`routes/nl_query.rs`, client disconnect or internal error): instead of `"[]"`, store the history loaded at the start of the request (`history_messages`) plus this round's question as `{"role":"user","content":question}`.
+   - Half-finished tool-call sequences from the interrupted round are still never persisted.
+   - Earlier turns and the question stay available.
+3. Both fixes apply to **all providers**. They change only what is persisted after a failure; successful queries are unaffected.
+
+
 
 | File | Change |
 | --- | --- |
@@ -190,8 +212,9 @@ The create, update and read endpoints (`routes/llm.rs`) accept and return `genai
 | `backend-rs/src/store/{ddl.rs,mod.rs}`, `routes/llm.rs` | `genaihub_tier` column, migration, read/write and validation |
 | `frontend/src/services/queryStreamManager.ts` + answer area component | Handle and show the `status` event |
 | `frontend/src/pages/LLMConfigPage.tsx`, `frontend/src/i18n/locales/{zh,en}.json` | Tier Select and copy |
+| `backend-rs/src/services/agent/mod.rs`, `backend-rs/src/routes/nl_query.rs` | §4.7: keep the context after LLM API errors, auth failures and partial saves |
 
-The Python backend, `openai_compatible` behaviour and the existing settings are unchanged.
+The Python backend and the existing settings are unchanged. `openai_compatible` behaviour is unchanged, except for the §4.7 context-keeping after failures.
 
 ## 6. Testing
 
@@ -212,6 +235,9 @@ The Python backend, `openai_compatible` behaviour and the existing settings are 
   - only older results are truncated;
   - persisted messages are untouched.
 - Migration: an old database gains the column and defaults to `DEFAULT`.
+- Context keeping:
+  - after a mocked LLM 500 or 429 that is no longer retried, `done` contains `conversation_messages`, and the next request's history includes the earlier turns and the question;
+  - a partial save stores the previous history plus the question, never `[]`.
 
 **Regression and manual checks:**
 - `cargo test` and `npm run build` pass.
@@ -226,7 +252,8 @@ The Python backend, `openai_compatible` behaviour and the existing settings are 
 2. When retries are impossible or exhausted, a friendly message appears containing the tier, the suggestions and the request ID.
 3. With tier pacing on, typical multi-round queries rarely reach the gateway's 429.
 4. Request token volume drops when earlier tool results are long, while answer quality shows no obvious regression.
-5. `openai_compatible` configs and the Python backend behave exactly as before.
+5. `openai_compatible` configs and the Python backend behave exactly as before, apart from §4.7.
+6. After a query is interrupted by an LLM error, auth failure or disconnect, asking "continue" keeps the earlier context. The model knows the original question and the steps already completed.
 
 ## 8. Open items
 

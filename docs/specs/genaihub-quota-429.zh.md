@@ -61,7 +61,7 @@ LLM API 错误 (429): Token limit is exceeded. Try again in 33 seconds.
 | 重试是否作用于 OpenAI 兼容 provider | **否**，仅 GenAI Hub |
 | 改哪个后端 | **只改 Rust**（Python 保持原样） |
 
-**原则：** 所有新行为只对 `provider = genaihub` 的配置生效，`openai_compatible` 配置的行为逐字节保持不变。
+**原则：** §4.1–§4.6 的新行为只对 `provider = genaihub` 的配置生效，`openai_compatible` 配置的行为逐字节保持不变。唯一例外是 §4.7「中断后保留上下文」，它对所有 provider 生效；需求方要求把它并入本 spec。
 
 ## 4. 设计
 
@@ -179,6 +179,28 @@ i18n 增加中英文键。
 
 创建、更新、读取接口（`routes/llm.rs`）支持 `genaihub_tier` 字段，并校验取值；非法值返回 422，与现有 `genaihub_env` 的校验方式一致。
 
+### 4.7 中断后保留会话上下文（所有 provider）
+
+**现象：** 查询因 429 中断后，用户发送「从中断处继续」，模型回答说没有之前的问题和结果。
+
+**根因：** 这与 Rust 重写无关。Python 后端的逻辑完全相同，从 2026-06 引入会话历史时就已存在。
+
+- 每次请求只把会话中**最后一条**记录的 `raw_messages` 作为 LLM 历史（`get_latest_raw_messages`）。
+- 遇到 LLM API 错误（非 200）或 GenAI Hub 认证失败时，agent 的 `done` 事件不带 `conversation_messages`，路由层因此存入 `raw_messages = "[]"`。
+- 客户端断开或内部错误时的部分保存，存的也是 `"[]"`。
+- 结果是下一次提问会丢掉**全部**上下文，而不只是被中断的这一轮。数据库已核实：会话 39 第 234 行的 `raw_messages = []`。
+- 其他几类中断本来就会保留上下文：流超时、预算用完、轮次上限、输出被截断。
+
+**修复：**
+
+1. **LLM API 错误 / 认证失败**（`agent/mod.rs`）：与其他提前结束的路径一样，`done` 事件带上 `conversation_messages`（`conversation_json(&messages, max_history_messages)`）和 `llm_time_ms`。
+   - 出错发生在两轮之间，此时这一轮的 assistant 输出还没有追加进去；每条带 `tool_calls` 的 assistant 消息都已有对应的工具结果，所以可以安全保存。
+   - 错误块末尾追加提示「可继续提问接着分析」。
+2. **部分保存**（`routes/nl_query.rs`，客户端断开或内部错误）：不再存 `"[]"`，改为存本次请求开始时加载的历史（`history_messages`）加上本轮问题 `{"role":"user","content":question}`。
+   - 被中断这一轮里不完整的工具调用序列仍然不会保存。
+   - 之前的轮次和本轮问题都会保留。
+3. 两项修复都对**所有 provider** 生效，只影响出错后保存的内容；成功的查询不受影响。
+
 ## 5. 改动清单
 
 | 文件 | 改动 |
@@ -190,8 +212,9 @@ i18n 增加中英文键。
 | `backend-rs/src/store/{ddl.rs,mod.rs}`、`routes/llm.rs` | `genaihub_tier` 列、迁移、读写与校验 |
 | `frontend/src/services/queryStreamManager.ts` + 回答区组件 | 处理并显示 `status` 事件 |
 | `frontend/src/pages/LLMConfigPage.tsx`、`frontend/src/i18n/locales/{zh,en}.json` | tier 下拉框与文案 |
+| `backend-rs/src/services/agent/mod.rs`、`backend-rs/src/routes/nl_query.rs` | §4.7：LLM API 错误、认证失败和部分保存时保留上下文 |
 
-Python 后端、`openai_compatible` 行为、现有设置项均不变。
+Python 后端和现有设置项均不变；`openai_compatible` 的行为除 §4.7 出错后保留上下文外也不变。
 
 ## 6. 测试
 
@@ -212,6 +235,9 @@ Python 后端、`openai_compatible` 行为、现有设置项均不变。
   - 只截断较早的结果；
   - 持久化消息不受影响。
 - 迁移：旧数据库补上新列，默认值为 `DEFAULT`。
+- 上下文保留：
+  - mock LLM 返回 500，或返回不再重试的 429 后，`done` 事件中带有 `conversation_messages`，下一次请求的历史包含之前的轮次和本轮问题；
+  - 部分保存时存的是之前的历史加本轮问题，不再是 `[]`。
 
 **回归与手工验证：**
 - `cargo test` 和 `npm run build` 通过。
@@ -226,7 +252,8 @@ Python 后端、`openai_compatible` 行为、现有设置项均不变。
 2. 无法重试或重试用尽时，显示包含 tier、建议和 request ID 的友好提示。
 3. 开启 tier 限速后，典型的多轮查询很少再触发网关 429。
 4. 较早的工具结果较长时，请求 token 量下降，回答质量没有明显退化。
-5. `openai_compatible` 配置和 Python 后端的行为与之前完全一致。
+5. 除 §4.7 外，`openai_compatible` 配置和 Python 后端的行为与之前完全一致。
+6. 查询因 LLM 错误、认证失败或连接断开而中断后，发送「继续」时上下文仍在：模型知道原来的问题和已经完成的步骤。
 
 ## 8. 待确认
 
