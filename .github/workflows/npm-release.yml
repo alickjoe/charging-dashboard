@@ -3,8 +3,12 @@ name: npm Release
 # Builds the `aidbquery` + `aidbquery-runtime-win32-x64` npm packages,
 # smoke-tests them on a clean global install, publishes to npmjs.com,
 # and attaches the tarballs to a GitHub Release (offline fallback).
-# Triggered by tags like npm-v1.2.3 — fully separate from the exe
+# Triggered by tags like npm-v1.2.3 - fully separate from the exe
 # installer pipeline (tag v*, release.yml).
+# The runtime package ships the Rust backend (backend-rs) + its browser
+# sign-in sidecar + Electron; no Python.
+# Prerelease versions (containing "-", e.g. npm-v0.2.0-rust.1) are published
+# to the npm dist-tag `next` and marked as a GitHub prerelease.
 
 on:
   push:
@@ -34,14 +38,20 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend-rs/sidecar/aad-browser/package-lock.json
           registry-url: 'https://registry.npmjs.org/'
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: '3.12'
-          cache: 'pip'
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend-rs
 
       - name: Stamp version into main package
         run: |
@@ -61,9 +71,47 @@ jobs:
           npm run build
           cd ..
 
-      - name: Build runtime package (python + site-packages + electron)
+      - name: Build runtime package (Rust backend + sidecar + electron)
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/build-runtime.ps1 -RuntimePkgVersion "${{ steps.version.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { throw "build-runtime.ps1 failed" }
+
+      - name: Smoke test (backend binary /health)
+        run: |
+          $exe = Resolve-Path "desktop/runtime-build/package/runtime/backend/aidbquery-backend.exe"
+          $tmp = Join-Path $env:RUNNER_TEMP "adq-backend-smoke"
+          New-Item -ItemType Directory -Force -Path (Join-Path $tmp 'data') | Out-Null
+          # Free port: let the OS pick one, then release it for the backend.
+          $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+          $env:DATA_DIR = Join-Path $tmp 'data'
+          $env:AIDBQUERY_KEY_FILE = Join-Path $tmp 'secret.key'
+          $env:CORS_ORIGINS = 'http://localhost:5173,http://127.0.0.1:5173'
+          $env:RUST_LOG = 'info'
+          $out = Join-Path $tmp 'stdout.log'
+          $err = Join-Path $tmp 'stderr.log'
+          $proc = Start-Process -FilePath $exe -ArgumentList '--host', '127.0.0.1', '--port', "$port" `
+            -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -NoNewWindow
+          $ok = $false
+          $deadline = (Get-Date).AddSeconds(30)
+          try {
+            while ((Get-Date) -lt $deadline) {
+              if ($proc.HasExited) { break }
+              try {
+                $r = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2
+                if ($r.status -eq 'ok') { $ok = $true; break }
+              } catch { }
+              Start-Sleep -Milliseconds 500
+            }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+          if (-not $ok) {
+            Write-Host "--- backend stdout ---"; Get-Content $out -ErrorAction SilentlyContinue
+            Write-Host "--- backend stderr ---"; Get-Content $err -ErrorAction SilentlyContinue
+            throw "backend did not answer GET /health with {""status"":""ok""} within 30s (port $port)"
+          }
+          Write-Host "backend /health OK on port $port"
 
       - name: Pack main package
         env:
@@ -90,15 +138,22 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           $v = "${{ steps.version.outputs.version }}"
+          # Prereleases (e.g. 0.2.0-rust.1) go to the `next` dist-tag so
+          # `npm i -g aidbquery` keeps resolving to the latest stable release.
+          $tagArgs = @()
+          if ($v.Contains('-')) { $tagArgs = @('--tag', 'next') }
           # "./" prefix is required: a bare `dir/file.tgz` path with a single
           # slash gets parsed by npm as a GitHub owner/repo shorthand.
-          npm publish "./desktop/runtime-build/package/aidbquery-runtime-win32-x64-$v.tgz" --access public
-          npm publish "./desktop/aidbquery-$v.tgz" --access public
+          npm publish "./desktop/runtime-build/package/aidbquery-runtime-win32-x64-$v.tgz" --access public @tagArgs
+          if ($LASTEXITCODE -ne 0) { throw "npm publish (runtime) failed" }
+          npm publish "./desktop/aidbquery-$v.tgz" --access public @tagArgs
+          if ($LASTEXITCODE -ne 0) { throw "npm publish (main) failed" }
 
       - name: Create GitHub Release (tarball fallback)
         uses: softprops/action-gh-release@v2
         with:
           name: AI DB Query npm v${{ steps.version.outputs.version }}
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           files: |
             desktop/runtime-build/package/aidbquery-runtime-win32-x64-${{ steps.version.outputs.version }}.tgz
             desktop/aidbquery-${{ steps.version.outputs.version }}.tgz

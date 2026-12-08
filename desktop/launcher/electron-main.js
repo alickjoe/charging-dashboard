@@ -2,7 +2,7 @@
 
 // Electron main process for the npm desktop deployment.
 // Adapted from the exe deployment's electron/main.js; the differences are:
-//   - backend runs as portable Python + uvicorn (no aiquery-backend.exe)
+//   - backend is the Rust aidbquery-backend.exe from the runtime package
 //   - backend port is dynamic (8000, or the next free port)
 //   - API base URL is handed to the renderer via preload
 //   - data/logs live in %APPDATA%\aidbquery
@@ -40,19 +40,13 @@ if (!gotLock) {
 
     try {
       const rt = runtimeMod.resolveRuntime();
-      const { backendDir } = runtimeMod.vendorDirs();
-      if (!require('fs').existsSync(path.join(backendDir, 'app', 'main.py'))) {
-        throw new Error(`后端源码缺失: ${backendDir}`);
-      }
 
       const port = await backend.pickPort();
-      loggers.backend('electron', `Starting backend: ${rt.pythonExe}`);
+      loggers.backend('electron', `Starting backend: ${rt.backendExe}`);
       loggers.backend('electron', `port=${port} DATA_DIR=${env.dataDir()}`);
 
       backendHandle = backend.startBackend({
-        pythonExe: rt.pythonExe,
-        backendDir,
-        sitePackages: rt.sitePackages,
+        backendExe: rt.backendExe,
         port,
         dataDir: env.dataDir(),
       });

@@ -1,7 +1,7 @@
 'use strict';
 
-// Locates the runtime pieces (portable Python, pre-built site-packages,
-// Electron binary) and the vendored app assets (backend source, frontend dist).
+// Locates the runtime pieces (Rust backend binary, its browser-login sidecar,
+// Electron binary) and the vendored app assets (frontend dist).
 //
 // Resolution order per component:
 //   1. AIDB_* environment override (development against a repo checkout)
@@ -13,12 +13,21 @@ const path = require('path');
 
 const { RUNTIME_PACKAGE } = require('./env');
 
+const BACKEND_EXE_NAME = process.platform === 'win32' ? 'aidbquery-backend.exe' : 'aidbquery-backend';
+
+// Files the GenAI Hub browser sign-in sidecar needs at runtime (relative to
+// the sidecar directory).
+const SIDECAR_FILES = [
+  'package.json',
+  'login.mjs',
+  'totp.mjs',
+  path.join('node_modules', 'playwright-core', 'package.json'),
+];
+
 function vendorDirs() {
-  const backendDir = process.env.AIDB_BACKEND_DIR
-    || path.join(__dirname, '..', 'vendor', 'backend');
   const frontendDist = process.env.AIDB_FRONTEND_DIST
     || path.join(__dirname, '..', 'vendor', 'frontend-dist');
-  return { backendDir, frontendDist };
+  return { frontendDist };
 }
 
 function findRuntimeDir(hasComponentOverrides) {
@@ -33,7 +42,7 @@ function findRuntimeDir(hasComponentOverrides) {
   if (process.platform !== 'win32') {
     throw new Error(
       'aidbquery 桌面版运行时目前仅提供 Windows x64 版本。\n'
-      + '开发环境请通过 AIDB_PYTHON / AIDB_ELECTRON / AIDB_SITE_PACKAGES '
+      + '开发环境请通过 AIDB_BACKEND_EXE / AIDB_ELECTRON '
       + '等环境变量指向本地组件。'
     );
   }
@@ -52,27 +61,41 @@ function devElectronPath() {
   return null;
 }
 
+// Sidecar location as the backend will resolve it: AIDBQUERY_AAD_SIDECAR
+// (path to login.mjs) wins, otherwise <exe dir>/sidecar/aad-browser.
+function sidecarDirFor(backendExe) {
+  if (process.env.AIDBQUERY_AAD_SIDECAR) {
+    return path.dirname(path.resolve(process.env.AIDBQUERY_AAD_SIDECAR));
+  }
+  return path.join(path.dirname(backendExe), 'sidecar', 'aad-browser');
+}
+
+// Returns the list of missing sidecar files (empty when complete).
+function missingSidecarFiles(sidecarDir) {
+  return SIDECAR_FILES
+    .map((rel) => path.join(sidecarDir, rel))
+    .filter((p) => !fs.existsSync(p));
+}
+
 function resolveRuntime() {
-  const hasComponentOverrides = Boolean(
-    process.env.AIDB_PYTHON && process.env.AIDB_SITE_PACKAGES && process.env.AIDB_ELECTRON,
-  );
+  // The backend override is enough to skip the runtime package: Electron then
+  // falls back to the devDependency binary unless AIDB_ELECTRON is set.
+  const hasComponentOverrides = Boolean(process.env.AIDB_BACKEND_EXE);
   const runtimeDir = findRuntimeDir(hasComponentOverrides);
-  const pythonExe = process.env.AIDB_PYTHON
-    || path.join(runtimeDir, 'python', 'python.exe');
-  const sitePackages = process.env.AIDB_SITE_PACKAGES
-    || path.join(runtimeDir, 'site-packages');
+  const backendExe = process.env.AIDB_BACKEND_EXE
+    ? path.resolve(process.env.AIDB_BACKEND_EXE)
+    : path.join(runtimeDir, 'backend', BACKEND_EXE_NAME);
 
   // Electron: explicit override > runtime package binary > devDependency.
   let electronExe = process.env.AIDB_ELECTRON
-    || path.join(runtimeDir, 'electron', 'electron.exe');
-  if (!fs.existsSync(electronExe)) {
+    || (runtimeDir ? path.join(runtimeDir, 'electron', 'electron.exe') : '');
+  if (!electronExe || !fs.existsSync(electronExe)) {
     electronExe = devElectronPath() || electronExe; // keep original path for the error message
   }
 
   const missing = [];
-  if (!pythonExe || !fs.existsSync(pythonExe)) missing.push(`python: ${pythonExe}`);
-  if (!electronExe || !fs.existsSync(electronExe)) missing.push(`electron: ${electronExe}`);
-  if (!sitePackages || !fs.existsSync(sitePackages)) missing.push(`site-packages: ${sitePackages}`);
+  if (!backendExe || !fs.existsSync(backendExe)) missing.push(`backend: ${backendExe}`);
+  if (!electronExe || !fs.existsSync(electronExe)) missing.push(`electron: ${electronExe || '(AIDB_ELECTRON / electron devDependency)'}`);
   if (missing.length) {
     throw new Error(
       '运行时不完整或未安装，缺少以下组件：\n  ' + missing.join('\n  ')
@@ -80,7 +103,15 @@ function resolveRuntime() {
     );
   }
 
-  return { runtimeDir, pythonExe, electronExe, sitePackages };
+  return { runtimeDir, backendExe, electronExe, sidecarDir: sidecarDirFor(backendExe) };
 }
 
-module.exports = { vendorDirs, findRuntimeDir, resolveRuntime, devElectronPath };
+module.exports = {
+  SIDECAR_FILES,
+  vendorDirs,
+  findRuntimeDir,
+  resolveRuntime,
+  devElectronPath,
+  sidecarDirFor,
+  missingSidecarFiles,
+};

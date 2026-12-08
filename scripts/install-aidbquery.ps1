@@ -6,7 +6,7 @@
 .DESCRIPTION
   1. Ensures Node.js >= 18 is available (downloads a portable copy into
      %LOCALAPPDATA%\Programs\aidbquery\node when missing or too old)
-  2. Stops a running instance (Windows locks electron.exe / python.exe, so an
+  2. Stops a running instance (Windows locks electron.exe / the backend exe, so an
      upgrade over a running app fails or leaves a half-upgraded tree)
   3. Installs the `aidbquery` npm package globally (user prefix, no admin)
   4. Creates user-level Start Menu + Desktop shortcuts (unless -NoShortcuts)
@@ -176,7 +176,7 @@ $adqCmd = Join-Path $prefix 'adq.cmd'
 Info 'Step 2/5: Stopping a running instance (if any) ...'
 # ---------------------------------------------------------------------------
 if (Test-Path $adqCmd) {
-  # Windows locks electron.exe / the portable python while the app is open, so
+  # Windows locks electron.exe / aidbquery-backend.exe while the app is open, so
   # `npm install -g` over a running app fails with EPERM (or partially updates
   # the tree). Ask the installed launcher to stop the app first.
   Info 'Stopping the installed app so no files are locked ...'
