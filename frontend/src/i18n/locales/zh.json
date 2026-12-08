@@ -158,7 +158,11 @@
       "statusError": "登录失败：{code}",
       "relogin": "重新登录",
       "logout": "退出登录",
-      "loggedOut": "已退出 GenAI Hub 登录"
+      "loggedOut": "已退出 GenAI Hub 登录",
+      "tier": "配额 Tier",
+      "tierHint": "可在 Backstage 查到账号的 tier。选得偏低只会让查询变慢，选得偏高可能会触发 429 限流。",
+      "tierOption": "{tier}（{rpm} 请求/分钟，{tpm} token/分钟）",
+      "tierOff": "关闭（仅自动重试）"
     },
     "generalSettings": {
       "title": "AI 查询通用设置",
@@ -283,6 +287,8 @@
     "phaseConnecting": "正在连接 AI 服务...",
     "phaseThinking": "AI 正在分析...",
     "phaseExecuting": "正在执行查询...",
+    "rateLimitRetry": "GenAI Hub 配额限流，{sec} 秒后重试（第 {attempt}/{max} 次）...",
+    "rateLimitPacing": "按配额 tier 控制请求速率，等待 {sec} 秒...",
     "phaseDone": "分析完成",
     "process": "分析过程",
     "processSteps": "{count} 步"

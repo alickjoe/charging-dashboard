@@ -976,17 +976,23 @@ export default function NLQueryPage() {
             runningStream.phase === 'thinking' ? t('block.phaseThinking') :
             runningStream.phase === 'executing' ? t('block.phaseExecuting') :
             t('block.thinking');
+          const wait = runningStream.rateLimitWait;
+          const waitSec = wait ? Math.max(0, Math.ceil((wait.until - Date.now()) / 1000)) : 0;
+          const waiting = wait !== null && waitSec > 0;
+          const label = !waiting ? phaseLabel
+            : wait.reason === 'pacing' ? t('block.rateLimitPacing', { sec: waitSec })
+            : t('block.rateLimitRetry', { sec: waitSec, attempt: wait.attempt, max: wait.maxAttempts });
           return (
             <div style={{
               display: 'flex', alignItems: 'center', gap: 8,
               padding: '6px 24px',
-              background: '#f6ffed',
-              borderTop: '1px solid #b7eb8f',
-              borderBottom: '1px solid #b7eb8f',
+              background: waiting ? '#fffbe6' : '#f6ffed',
+              borderTop: `1px solid ${waiting ? '#ffe58f' : '#b7eb8f'}`,
+              borderBottom: `1px solid ${waiting ? '#ffe58f' : '#b7eb8f'}`,
             }}>
               <Spin size="small" />
-              <Text style={{ fontSize: 13, color: '#52c41a', fontWeight: 500 }}>
-                {phaseLabel}
+              <Text style={{ fontSize: 13, color: waiting ? '#d48806' : '#52c41a', fontWeight: 500 }}>
+                {label}
               </Text>
               {runningStream.elapsed > 0 && (
                 <Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>

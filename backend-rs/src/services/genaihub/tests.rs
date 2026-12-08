@@ -13,6 +13,7 @@ use super::GenaiHubState;
 use super::environments::{GenaihubEnv, TEST_AUTHORITY, get_env};
 use super::errors::{GenaihubAuthError, HubError};
 use super::oauth::{self, DeviceLoginDeps, TokenSet};
+use super::rate_limiter::{QuotaCtx, WaitInfo};
 use super::token_manager::cache_key;
 use crate::services::llm_client;
 use crate::store;
@@ -213,6 +214,113 @@ async fn send_chat_retries_after_401_and_temperature_400() {
     let last: Value = serde_json::from_slice(body).unwrap();
     assert!(last.get("temperature").is_none());
     assert_ne!(headers["authorization"], "Bearer old");
+}
+
+fn rate_limited() -> (u16, Value) {
+    (429, json!({"error": {"message": "Token limit is exceeded. Try again in 2 seconds."}}))
+}
+
+fn test_quota_ctx() -> (QuotaCtx, tokio::sync::mpsc::UnboundedReceiver<WaitInfo>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut q = QuotaCtx::new(Some(tx));
+    q.sleep_scale = 0.0;
+    (q, rx)
+}
+
+#[tokio::test]
+async fn send_chat_retries_429_then_succeeds() {
+    let ctx = setup().await;
+    let hub = hub_with(TokenSet::new("tok", oauth::now() + 3600.0, ""));
+    ctx.mock.on(CHAT, vec![rate_limited(), rate_limited(), (200, json!({"choices": []}))]);
+    let (mut q, mut rx) = test_quota_ctx();
+    let resp = llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), &cfg("gaih-gpt-5-1", "ropc"), &json!({}), &mut q)
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(resp.reservation.is_some());
+    assert_eq!(ctx.mock.calls_to(CHAT).len(), 3);
+    let waits: Vec<WaitInfo> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert_eq!(waits.iter().map(|w| (w.attempt, w.reason, w.wait_sec)).collect::<Vec<_>>(), [(1, "429", 2), (2, "429", 2)]);
+    assert_eq!(q.remaining_sec, 56.0);
+}
+
+#[tokio::test]
+async fn send_chat_gives_up_after_three_429_retries() {
+    let ctx = setup().await;
+    let hub = hub_with(TokenSet::new("tok", oauth::now() + 3600.0, ""));
+    ctx.mock.on(CHAT, vec![rate_limited()]);
+    let (mut q, _rx) = test_quota_ctx();
+    let c = cfg("gaih-gpt-5-1", "ropc");
+    let resp = llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), &c, &json!({}), &mut q).await.unwrap();
+    assert_eq!(resp.status, 429);
+    assert_eq!(ctx.mock.calls_to(CHAT).len(), 4);
+    let quota = resp.quota.clone().unwrap();
+    assert_eq!((quota.retries, quota.waited_sec, quota.monthly), (3, 6.0, false));
+    let body = resp.bytes().await.unwrap();
+    assert!(llm_client::error_detail_q(&c, 429, &body, Some(&quota)).contains("已重试 3 次、共等待 6 秒仍失败"));
+}
+
+#[tokio::test]
+async fn send_chat_429_respects_budget_and_monthly_quota() {
+    let ctx = setup().await;
+    let hub = hub_with(TokenSet::new("tok", oauth::now() + 3600.0, ""));
+    let c = cfg("gaih-gpt-5-1", "ropc");
+    // Remaining budget is smaller than the suggested wait: fail at once.
+    ctx.mock.on(CHAT, vec![rate_limited()]);
+    let (mut q, _rx) = test_quota_ctx();
+    q.remaining_sec = 1.5;
+    let resp = llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), &c, &json!({}), &mut q).await.unwrap();
+    assert_eq!((resp.status, resp.quota.unwrap().retries), (429, 0));
+    assert_eq!(ctx.mock.calls_to(CHAT).len(), 1);
+    // Monthly allowance exhausted: waiting cannot help.
+    ctx.mock.on(CHAT, vec![(429, json!({"error": {"message": "Monthly token quota exceeded. Try again in 2 seconds."}}))]);
+    let (mut q, _rx) = test_quota_ctx();
+    let resp = llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), &c, &json!({}), &mut q).await.unwrap();
+    assert!(resp.quota.unwrap().monthly);
+    assert_eq!(ctx.mock.calls_to(CHAT).len(), 2);
+}
+
+#[tokio::test]
+async fn openai_compatible_429_is_not_retried() {
+    let ctx = setup().await;
+    let hub = GenaiHubState::default();
+    ctx.mock.on("/v1/chat/completions", vec![rate_limited()]);
+    let base = get_env("qa").unwrap().base_url;
+    let c = json!({"provider": "openai_compatible", "api_base": format!("{base}/v1"), "api_key": "k", "model": "m"});
+    let (mut q, _rx) = test_quota_ctx();
+    let resp = llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), c.as_object().unwrap(), &json!({}), &mut q)
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 429);
+    assert!(resp.quota.is_none());
+    assert_eq!(ctx.mock.calls_to("/v1/chat/completions").len(), 1);
+}
+
+#[tokio::test]
+async fn pacing_waits_when_tier_window_is_full() {
+    let ctx = setup().await;
+    let hub = hub_with(TokenSet::new("tok", oauth::now() + 3600.0, ""));
+    ctx.mock.on(CHAT, vec![(200, json!({"choices": []}))]);
+    let mut c = cfg("gaih-gpt-5-1", "ropc");
+    // Fill the DEFAULT window (90% of 25k TPM) for this identity.
+    let thirty_s_ago = std::time::Instant::now() - Duration::from_secs(30);
+    hub.limiter.force(&super::token_manager::key_of(&c), 22_500, thirty_s_ago);
+    let (mut q, mut rx) = test_quota_ctx();
+    let resp = llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), &c, &json!({}), &mut q).await.unwrap();
+    assert_eq!(resp.status, 200);
+    let first = rx.try_recv().unwrap();
+    assert_eq!((first.reason, first.attempt), ("pacing", 0));
+    assert!((30..=31).contains(&first.wait_sec));
+    // Sleeps are not real here, so the window never drains: once the remaining
+    // budget is too small the request is sent anyway.
+    assert!(rx.try_recv().is_err());
+    assert!(q.remaining_sec < 30.0);
+    // OFF disables pacing entirely.
+    c.insert("genaihub_tier".into(), json!("OFF"));
+    let (mut q, mut rx) = test_quota_ctx();
+    llm_client::send_chat_ctx(&hub, &reqwest::Client::new(), &c, &json!({}), &mut q).await.unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(q.remaining_sec, 60.0);
 }
 
 // ── token_manager ────────────────────────────────────────────────────

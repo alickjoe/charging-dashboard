@@ -16,9 +16,10 @@ use crate::json::{float, round2};
 use crate::services::ai_query_settings;
 use crate::services::genaihub::catalog;
 use crate::services::genaihub::environments::{get_env, list_envs};
+use crate::services::genaihub::rate_limiter;
 use crate::services::genaihub::errors::{GenaihubAuthError, HubError};
 use crate::services::genaihub::token_manager::cache_key;
-use crate::services::llm_client::{ChatError, error_detail, http_client, is_genaihub, send_chat};
+use crate::services::llm_client::{ChatError, error_detail_q, http_client, is_genaihub, send_chat};
 use crate::store::{self, Row, llm_configs};
 use crate::util::pystr::{py_head, py_strip};
 use crate::util::pyval::{py_str, py_truthy};
@@ -133,6 +134,7 @@ fn row_to_response(row: &Row) -> Value {
     m.insert("auth_mode".into(), get_opt(row, "auth_mode"));
     m.insert("aad_username".into(), get_opt(row, "aad_username"));
     m.insert("has_totp_secret".into(), json!(store::truthy(row.get("aad_totp_secret"))));
+    m.insert("genaihub_tier".into(), if genaihub { json!(rate_limiter::tier_name(row)) } else { Value::Null });
     Value::Object(m)
 }
 
@@ -250,6 +252,7 @@ async fn create_llm_config(body: Bytes) -> ApiResult<Response> {
     let aad_username = b.opt_str("aad_username");
     let aad_password = b.opt_str("aad_password");
     let aad_totp_secret = b.opt_str("aad_totp_secret");
+    let genaihub_tier = b.opt_literal("genaihub_tier", &rate_limiter::TIER_VALUES);
     if !b.ok() {
         return Err(unprocessable(std::mem::take(&mut b.errors)));
     }
@@ -293,6 +296,7 @@ async fn create_llm_config(body: Bytes) -> ApiResult<Response> {
     data.insert("aad_username".into(), opt_json(aad_username.clone()));
     data.insert("aad_password".into(), opt_json(aad_password));
     data.insert("aad_totp_secret".into(), opt_json(aad_totp_secret));
+    data.insert("genaihub_tier".into(), json!(genaihub_tier.unwrap_or_else(|| rate_limiter::DEFAULT_TIER.into())));
     if provider == "genaihub" {
         validate_genaihub_model(&model)?;
         let env = get_env(genaihub_env.as_deref().unwrap_or("")).map_err(ApiError::internal)?;
@@ -300,7 +304,7 @@ async fn create_llm_config(body: Bytes) -> ApiResult<Response> {
         data.insert("api_key".into(), json!(""));
         data.insert("aad_username".into(), json!(py_strip(aad_username.as_deref().unwrap_or(""))));
     } else {
-        for f in ["genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret"] {
+        for f in ["genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret", "genaihub_tier"] {
             data.insert(f.into(), Value::Null);
         }
     }
@@ -335,6 +339,7 @@ async fn update_llm_config(
     put("aad_username", b.opt_str("aad_username").map(Value::String));
     put("aad_password", b.opt_str("aad_password").map(Value::String));
     put("aad_totp_secret", b.opt_str("aad_totp_secret").map(Value::String));
+    put("genaihub_tier", b.opt_literal("genaihub_tier", &rate_limiter::TIER_VALUES).map(Value::String));
     let clear_totp = b.bool_or("clear_totp_secret", false);
     if clear_totp {
         put("clear_totp_secret", Some(Value::Bool(true)));
@@ -523,12 +528,13 @@ async fn test_llm_config(State(state): State<SharedState>, Path(raw): Path<Strin
         });
         let resp = send_chat(&state.genaihub, &client, &row, &body).await?;
         let status = resp.status;
+        let quota = resp.quota.clone();
         let bytes = resp.bytes().await?;
-        Ok::<_, ChatError>((status, bytes))
+        Ok::<_, ChatError>((status, quota, bytes))
     }
     .await;
     match result {
-        Ok((status, bytes)) => {
+        Ok((status, quota, bytes)) => {
             let latency = round2(start.elapsed().as_secs_f64() * 1000.0);
             if status == 200 {
                 let mut message = format!("连接成功 (模型: {model_s})");
@@ -537,7 +543,7 @@ async fn test_llm_config(State(state): State<SharedState>, Path(raw): Path<Strin
                 }
                 test_response("ok", message, float(latency))
             } else {
-                let detail = error_detail(&row, status, &bytes);
+                let detail = error_detail_q(&row, status, &bytes, quota.as_ref());
                 test_response("error", format!("API 返回错误 ({status}): {detail}"), float(latency))
             }
         }

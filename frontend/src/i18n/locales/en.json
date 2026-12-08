@@ -157,7 +157,11 @@
       "statusError": "Sign-in failed: {code}",
       "relogin": "Sign in again",
       "logout": "Sign out",
-      "loggedOut": "Signed out of GenAI Hub"
+      "loggedOut": "Signed out of GenAI Hub",
+      "tier": "Quota tier",
+      "tierHint": "Look up your account tier in Backstage. Too low only slows queries down; too high may trigger 429 rate limiting.",
+      "tierOption": "{tier} ({rpm} requests/min, {tpm} tokens/min)",
+      "tierOff": "Off (auto-retry only)"
     },
     "generalSettings": {
       "title": "AI Query Settings",
@@ -282,6 +286,8 @@
     "phaseConnecting": "Connecting to AI service...",
     "phaseThinking": "AI is analyzing...",
     "phaseExecuting": "Executing query...",
+    "rateLimitRetry": "GenAI Hub rate limited, retrying in {sec}s (attempt {attempt}/{max})...",
+    "rateLimitPacing": "Pacing requests to the quota tier, waiting {sec}s...",
     "phaseDone": "Analysis Complete",
     "process": "Process",
     "processSteps": "{count} steps"

@@ -186,6 +186,9 @@ struct Exchange {
     conversation_id: i64,
     question: String,
     skill_ids_json: String,
+    /// Prior history plus this question: saved when the run ends without its own
+    /// conversation snapshot, so the next question keeps the context (§4.7).
+    partial_raw: String,
 }
 
 async fn persist_exchange(
@@ -196,13 +199,9 @@ async fn persist_exchange(
     partial: bool,
     note: Option<&str>,
 ) -> anyhow::Result<()> {
-    let raw_msgs_json = if partial {
-        "[]".to_string()
-    } else {
-        match final_messages {
-            Some(v) if py_truthy(&v) => dumps(&v, SPACED_UTF8),
-            _ => "[]".to_string(),
-        }
+    let raw_msgs_json = match final_messages {
+        Some(v) if !partial && py_truthy(&v) => dumps(&v, SPACED_UTF8),
+        _ => ex.partial_raw.clone(),
     };
     let mut blocks = blocks;
     if let Some(note) = note {
@@ -345,7 +344,10 @@ async fn nl_query_stream(State(state): State<SharedState>, body: Bytes) -> ApiRe
         }
     };
 
-    let exchange = Arc::new(Exchange { conversation_id, question: req.question.clone(), skill_ids_json });
+    let mut partial_history = history_messages.clone();
+    partial_history.push(json!({"role": "user", "content": req.question}));
+    let partial_raw = dumps(&Value::Array(partial_history), SPACED_UTF8);
+    let exchange = Arc::new(Exchange { conversation_id, question: req.question.clone(), skill_ids_json, partial_raw });
     let history_messages = if history_messages.is_empty() { None } else { Some(history_messages) };
     let (question, language) = (req.question.clone(), req.language.clone());
 
