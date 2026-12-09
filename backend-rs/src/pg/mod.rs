@@ -36,6 +36,34 @@ use crate::tunnel::TunnelManager;
 /// Timeout (seconds) for establishing a pool (one SSL attempt / one row).
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const POOL_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Budget for a WSS-tunnelled connection (tunnel probe + pool creation).
+pub const TUNNEL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// After a failed on-demand reconnect, return the cached error for this long.
+pub const RECONNECT_COOLDOWN: Duration = Duration::from_secs(10);
+
+pub const DIRECT_TIMEOUT_MESSAGE: &str = "连接超时：无法在 10 秒内连接到数据库，请检查网络或主机地址";
+pub const TUNNEL_TIMEOUT_MESSAGE: &str =
+    "连接超时：经 WSS 隧道在 30 秒内未能完成数据库连接（隧道已建立，可能是网络较慢或数据库无响应），请稍后重试";
+
+pub fn is_tunnel_row(row: &Row) -> bool {
+    crate::store::truthy(row.get("tunnel_mode"))
+}
+
+/// Total time allowed to establish a pool for this connection row.
+pub fn connection_budget(row: &Row) -> Duration {
+    if is_tunnel_row(row) { TUNNEL_CONNECTION_TIMEOUT } else { CONNECTION_TIMEOUT }
+}
+
+/// User-facing text for a failed connection attempt (same wording as the
+/// connection test).
+pub fn describe_connect_error(e: &PgError, tunnel: bool) -> String {
+    if e.is_timeout() {
+        return if tunnel { TUNNEL_TIMEOUT_MESSAGE } else { DIRECT_TIMEOUT_MESSAGE }.to_string();
+    }
+    let msg = format!("连接失败: {e}");
+    let msg = crate::util::pystr::py_strip(&msg);
+    if msg.is_empty() { "连接失败".to_string() } else { msg.to_string() }
+}
 
 const RESET_QUERY: &str =
     "SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;";
@@ -867,51 +895,95 @@ fn settings_from_row(row: &Row) -> PoolSettings {
 
 // ─── pools registry ──────────────────────────────────────────────────
 
+/// Per-connection reconnect slot: the mutex makes reconnects single-flight,
+/// the value caches the last failure for `RECONNECT_COOLDOWN`.
+type Slot = Arc<tokio::sync::Mutex<Option<(Instant, String)>>>;
+
 #[derive(Clone)]
 pub struct Pools {
     inner: Arc<RwLock<HashMap<String, Option<Pool>>>>,
+    slots: Arc<StdMutex<HashMap<String, Slot>>>,
     tunnels: TunnelManager,
+}
+
+fn log_pool_created(name: &str, row: &Row, started: Instant) {
+    tracing::info!(
+        "Pool created: {} -> {}:{}/{} ({}, {:.1}s)",
+        name,
+        row_str(row, "host"),
+        row_str(row, "port"),
+        row_str(row, "database"),
+        if is_tunnel_row(row) { "tunnel" } else { "direct" },
+        started.elapsed().as_secs_f64()
+    );
 }
 
 impl Pools {
     pub fn new(tunnels: TunnelManager) -> Self {
-        Self { inner: Arc::new(RwLock::new(HashMap::new())), tunnels }
+        Self {
+            inner: Arc::new(RwLock::new(HashMap::new())),
+            slots: Arc::new(StdMutex::new(HashMap::new())),
+            tunnels,
+        }
     }
 
     pub fn tunnels(&self) -> &TunnelManager {
         &self.tunnels
     }
 
+    fn slot(&self, name: &str) -> Slot {
+        self.slots.lock().unwrap().entry(name.to_string()).or_default().clone()
+    }
+
+    /// Create a pool within the connection's budget, logging the outcome.
+    async fn create_logged(&self, name: &str, row: &Row) -> Result<Pool, PgError> {
+        let started = Instant::now();
+        let budget = connection_budget(row);
+        match tokio::time::timeout(budget, self.create_pool_from_row(row)).await {
+            Ok(Ok(p)) => {
+                log_pool_created(name, row, started);
+                Ok(p)
+            }
+            Ok(Err(e)) if !e.is_timeout() => {
+                tracing::error!("Failed to create pool for {}: {}", name, e);
+                Err(e)
+            }
+            _ => {
+                tracing::error!(
+                    "Timeout creating pool for {} ({}:{}, {}, budget {}s)",
+                    name,
+                    row_str(row, "host"),
+                    row_str(row, "port"),
+                    if is_tunnel_row(row) { "tunnel" } else { "direct" },
+                    budget.as_secs()
+                );
+                Err(PgError(String::new()))
+            }
+        }
+    }
+
     /// `create_pools_from_rows` (rows must have decrypted passwords).
+    /// Direct connections are created before returning; tunnelled ones are
+    /// created in the background so a slow tunnel does not delay startup.
     pub async fn create_from_rows(&self, rows: Vec<Row>) {
-        let futs = rows.into_iter().map(|row| async move {
+        let (tunnel_rows, direct_rows): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(is_tunnel_row);
+        for row in tunnel_rows {
+            let this = self.clone();
             let name = row_str(&row, "name");
-            let res = tokio::time::timeout(CONNECTION_TIMEOUT, self.create_pool_from_row(&row)).await;
-            let pool = match res {
-                Ok(Ok(p)) => {
-                    tracing::info!(
-                        "Pool created: {} -> {}:{}/{}",
-                        name,
-                        row_str(&row, "host"),
-                        row_str(&row, "port"),
-                        row_str(&row, "database")
-                    );
-                    Some(p)
+            let slot = self.slot(&name);
+            tokio::spawn(async move {
+                let _g = slot.lock().await;
+                if this.is_available(&name).await {
+                    return;
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Failed to create pool for {}: {}", name, e);
-                    None
+                if let Ok(p) = this.create_logged(&name, &row).await {
+                    this.inner.write().await.insert(name, Some(p));
                 }
-                Err(_) => {
-                    tracing::error!(
-                        "Timeout creating pool for {} ({}:{})",
-                        name,
-                        row_str(&row, "host"),
-                        row_str(&row, "port")
-                    );
-                    None
-                }
-            };
+            });
+        }
+        let futs = direct_rows.into_iter().map(|row| async move {
+            let name = row_str(&row, "name");
+            let pool = self.create_logged(&name, &row).await.ok();
             self.inner.write().await.insert(name, pool);
         });
         futures::future::join_all(futs).await;
@@ -926,6 +998,59 @@ impl Pools {
             .cloned()
             .flatten()
             .ok_or_else(|| format!("Connection '{name}' not found or unavailable"))
+    }
+
+    /// Like `get`, but (re)creates the pool from the saved connection when it
+    /// is missing. Single-flight per connection; failures are cached for
+    /// `RECONNECT_COOLDOWN`.
+    pub async fn get_or_connect(&self, name: &str) -> Result<Pool, String> {
+        self.connect_inner(name, true).await
+    }
+
+    /// `get_or_connect` without the failure cool-down (explicit user test).
+    pub async fn connect_now(&self, name: &str) -> Result<Pool, String> {
+        self.connect_inner(name, false).await
+    }
+
+    async fn connect_inner(&self, name: &str, use_cooldown: bool) -> Result<Pool, String> {
+        if let Ok(p) = self.get(name).await {
+            return Ok(p);
+        }
+        let slot = self.slot(name);
+        let mut last = slot.lock().await;
+        if let Ok(p) = self.get(name).await {
+            return Ok(p);
+        }
+        if use_cooldown {
+            if let Some((at, err)) = last.as_ref() {
+                if at.elapsed() < RECONNECT_COOLDOWN {
+                    return Err(err.clone());
+                }
+            }
+        }
+        let not_found = || format!("Connection '{name}' not found or unavailable");
+        let row = match crate::store::connections::get_by_name(name).await {
+            Ok(Some(r)) => crate::store::connections::decrypt_password(r),
+            Ok(None) => return Err(not_found()),
+            Err(e) => {
+                tracing::error!("Failed to load connection {}: {}", name, e);
+                return Err(not_found());
+            }
+        };
+        match self.create_logged(name, &row).await {
+            Ok(p) => {
+                self.inner.write().await.insert(name.to_string(), Some(p.clone()));
+                *last = None;
+                tracing::info!("Reconnected: {}", name);
+                Ok(p)
+            }
+            Err(e) => {
+                let msg = describe_connect_error(&e, is_tunnel_row(&row));
+                tracing::warn!("Reconnect failed for {}: {}", name, msg);
+                *last = Some((Instant::now(), msg.clone()));
+                Err(msg)
+            }
+        }
     }
 
     /// `pools.get(name) is not None`.
@@ -953,10 +1078,14 @@ impl Pools {
 
     /// `rebuild_pool`: destroy, create, insert (key stays absent on failure).
     pub async fn rebuild(&self, name: &str, row: &Row) -> Result<Pool, PgError> {
+        let slot = self.slot(name);
+        let mut last = slot.lock().await;
+        *last = None;
         self.destroy(name).await;
+        let started = Instant::now();
         let pool = self.create_pool_from_row(row).await?;
         self.insert(name, Some(pool.clone())).await;
-        tracing::info!("Pool rebuilt: {}", name);
+        tracing::info!("Pool rebuilt: {} ({:.1}s)", name, started.elapsed().as_secs_f64());
         Ok(pool)
     }
 
@@ -978,8 +1107,30 @@ impl Pools {
         matches!(tokio::time::timeout(POOL_TEST_TIMEOUT, pool.fetch("SELECT 1", &[])).await, Ok(Ok(_)))
     }
 
-    /// `create_pool_from_row` (with tunnel + SSL attempts).
+    /// `create_pool_from_row` (with tunnel + SSL attempts). Tunnelled rows
+    /// get `TUNNEL_CONNECTION_TIMEOUT` for probe + pool creation as a whole;
+    /// a timeout is reported as an empty `PgError` (`is_timeout`).
     pub async fn create_pool_from_row(&self, row: &Row) -> Result<Pool, PgError> {
+        if !is_tunnel_row(row) {
+            return self.create_pool_inner(row.clone(), false).await;
+        }
+        match tokio::time::timeout(TUNNEL_CONNECTION_TIMEOUT, self.create_pool_inner(row.clone(), true)).await {
+            Ok(r) => r,
+            Err(_) => Err(PgError(String::new())),
+        }
+    }
+
+    /// Create a pool for a row whose host/port already point at a local
+    /// tunnel endpoint (connection test with an ephemeral bridge): tunnel
+    /// timeouts and warm-up apply. The caller enforces the total budget.
+    pub async fn create_pool_via_local_tunnel(&self, row: &Row) -> Result<Pool, PgError> {
+        let mut row = row.clone();
+        row.insert("tunnel_mode".into(), Value::from(0));
+        self.create_pool_inner(row, true).await
+    }
+
+    async fn create_pool_inner(&self, row: Row, via_tunnel: bool) -> Result<Pool, PgError> {
+        let row = &row;
         let mut host = row_str(row, "host");
         let mut port = row_str(row, "port");
         let mut ssl_mode: Option<String> = match row.get("ssl_mode") {
@@ -987,7 +1138,7 @@ impl Pools {
             Some(Value::Null) => None,
             Some(v) => Some(crate::util::pyval::py_str(v)),
         };
-        if crate::store::truthy(row.get("tunnel_mode")) {
+        if is_tunnel_row(row) {
             let key = match row.get("name") {
                 Some(v) if crate::util::pyval::py_truthy(v) => crate::util::pyval::py_str(v),
                 _ => format!("tunnel-{host}"),
@@ -1016,7 +1167,15 @@ impl Pools {
 
         let dsn = build_dsn(&row_str(row, "username"), &row_str(row, "password"), &host, &port, &row_str(row, "database"));
         let parts = parse_dsn(&dsn);
-        let settings = settings_from_row(row);
+        let mut settings = settings_from_row(row);
+        let attempt_timeout = if via_tunnel {
+            // Every tunnelled connection opens its own WSS session; warm up
+            // only one and create the rest on demand.
+            settings.min_size = settings.min_size.min(1);
+            TUNNEL_CONNECTION_TIMEOUT
+        } else {
+            CONNECTION_TIMEOUT
+        };
 
         let mut last_error = PgError("no connection attempt was made".into());
         for use_ssl in ssl_attempt_order(ssl_mode.as_deref()) {
@@ -1035,7 +1194,7 @@ impl Pools {
                 };
                 Pool::create(target, settings).await
             };
-            match tokio::time::timeout(CONNECTION_TIMEOUT, attempt).await {
+            match tokio::time::timeout(attempt_timeout, attempt).await {
                 Ok(Ok(p)) => return Ok(p),
                 Ok(Err(e)) => last_error = e,
                 Err(_) => last_error = PgError(String::new()),
@@ -1057,6 +1216,18 @@ mod tests {
         assert_eq!(ssl_attempt_order(Some("disable")), vec![false]);
         assert_eq!(ssl_attempt_order(Some("verify-full")), vec![false]);
         assert_eq!(ssl_attempt_order(None), vec![false]);
+    }
+
+    #[test]
+    fn tunnel_budget_and_messages() {
+        let tunnel: Row = serde_json::from_value(serde_json::json!({"tunnel_mode": 1})).unwrap();
+        let direct: Row = serde_json::from_value(serde_json::json!({"tunnel_mode": 0})).unwrap();
+        assert_eq!(connection_budget(&tunnel), TUNNEL_CONNECTION_TIMEOUT);
+        assert_eq!(connection_budget(&direct), CONNECTION_TIMEOUT);
+        let timeout = PgError(String::new());
+        assert_eq!(describe_connect_error(&timeout, true), TUNNEL_TIMEOUT_MESSAGE);
+        assert_eq!(describe_connect_error(&timeout, false), DIRECT_TIMEOUT_MESSAGE);
+        assert_eq!(describe_connect_error(&PgError("boom".into()), true), "连接失败: boom");
     }
 
     #[test]

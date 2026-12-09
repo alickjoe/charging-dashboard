@@ -123,7 +123,7 @@ pub async fn execute_nl_query(
     llm_config: &Map<String, Value>,
     question: &str,
 ) -> Result<Value, NlError> {
-    let pool = state.pools.get(connection_name).await.map_err(NlError::Value)?;
+    let pool = state.pools.get_or_connect(connection_name).await.map_err(NlError::Value)?;
 
     let schema_text = get_schema_text(&state.pools, connection_name).await;
     if schema_text.is_empty() || schema_text.starts_with("No tables") {

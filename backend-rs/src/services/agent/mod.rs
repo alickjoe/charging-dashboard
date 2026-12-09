@@ -211,7 +211,7 @@ mod tracing {
 }
 
 async fn execute_sql(state: &AppState, connection_name: &str, sql: &str) -> Result<(Vec<String>, Vec<Vec<PgValue>>), String> {
-    let pool = state.pools.get(connection_name).await?;
+    let pool = state.pools.get_or_connect(connection_name).await?;
     let qr = pool.fetch_readonly(sql).await.map_err(|e| e.to_string())?;
     Ok((qr.columns, qr.rows))
 }
@@ -260,8 +260,12 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
 
         let mut available: Vec<ConnSel> = Vec::new();
         let mut unavailable_names: Vec<String> = Vec::new();
-        for c in &connections {
-            if state.pools.is_available(&c.connection_name).await {
+        let ready = futures::future::join_all(
+            connections.iter().map(|c| state.pools.get_or_connect(&c.connection_name)),
+        )
+        .await;
+        for (c, r) in connections.iter().zip(ready) {
+            if r.is_ok() {
                 available.push(c.clone());
             } else {
                 unavailable_names.push(c.connection_name.clone());

@@ -48,7 +48,7 @@ Findings (12-09):
 
 - Add `Pools::get_or_connect(name)`: return the pool if present; otherwise (startup failure or never built) load the connection config from SQLite, build the pool and register it.
   - Only one reconnect per connection runs at a time (single-flight, locked by name); concurrent callers await the same result.
-  - After a failure, a **30 s** cool-down returns the last error immediately, so requests do not each block for 30 s.
+  - After a failure, a **10 s** cool-down returns the last error immediately, so requests do not each block for 30 s.
 - These call sites move from `get` / `is_available` to `get_or_connect`: AI query database selection (`agent/mod.rs`, `llm_service.rs`), data browsing (`db_explorer.rs`), custom queries (`custom_query.rs`) and connection tests (`connection_service.rs`).
 - Connection-list status (`is_available`) does not trigger a reconnect, so opening the page never blocks.
 
@@ -75,8 +75,9 @@ Findings (12-09):
 
 | File | Change |
 |---|---|
-| `backend-rs/src/pg/mod.rs` | `TUNNEL_CONNECTION_TIMEOUT`; budget by connection type; tunnel warm-up ≤1; `get_or_connect` (single-flight + 30 s failure cool-down); background tunnel pools at startup; durations in logs |
-| `backend-rs/src/tunnel.rs` | Distinguish "handshake timeout" from other errors for staged messages |
+| `backend-rs/src/pg/mod.rs` | `TUNNEL_CONNECTION_TIMEOUT`; budget by connection type; tunnel warm-up ≤1; `get_or_connect` (single-flight + 10 s failure cool-down); background tunnel pools at startup; durations in logs |
+| `backend-rs/src/tunnel.rs` | Unchanged (tunnel handshake failures already have their own "隧道连接失败" message) |
+| `backend-rs/src/routes/connections.rs` | Staged message when creating/rebuilding a tunnelled connection times out |
 | `backend-rs/src/services/connection_service.rs` | Saved-connection test uses `get_or_connect` and registers; temp test timed as a whole; staged timeout text |
 | `backend-rs/src/services/agent/mod.rs`, `llm_service.rs`, `db_explorer.rs`, `routes/custom_query.rs` | Use `get_or_connect` |
 | `backend-rs/src/main.rs` | Startup split: direct synchronous, tunnels in background |
@@ -101,8 +102,6 @@ No frontend changes (error text comes from the backend).
 4. App startup no longer waits on tunnelled connections.
 5. Direct connections keep today's behaviour, timeouts and messages.
 
-## 7. Open questions
+## 7. Decisions
 
-1. Is a 30 s tunnel timeout right (options: 20 / 30 / 60 s)?
-2. Is a 30 s failure cool-down right?
-3. Is warming up only one tunnelled connection acceptable (a second concurrent query pays one extra handshake)?
+- Tunnel timeout 30 s; failure cool-down 10 s; tunnelled pools warm up one connection.

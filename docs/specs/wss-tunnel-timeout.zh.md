@@ -48,7 +48,7 @@
 
 - `Pools` 新增 `get_or_connect(name)`：池存在直接返回；不存在（启动失败或从未建立）时，从 SQLite 读取连接配置并建池，成功后登记。
   - 同一连接同时只有一个重连在进行（single-flight，按连接名加锁），并发请求等待同一结果。
-  - 失败后 **30 秒** 冷却期内直接返回上次的错误，避免每次请求都卡 30 秒。
+  - 失败后 **10 秒** 冷却期内直接返回上次的错误，避免每次请求都卡 30 秒。
 - 以下调用点由 `get` / `is_available` 改为 `get_or_connect`：AI 查询选库（`agent/mod.rs`、`llm_service.rs`）、数据浏览（`db_explorer.rs`）、自定义查询（`custom_query.rs`）、连接测试（`connection_service.rs`）。
 - 连接列表的状态展示（`is_available`）不主动触发重连，避免打开页面就卡住。
 
@@ -75,8 +75,9 @@
 
 | 文件 | 改动 |
 |---|---|
-| `backend-rs/src/pg/mod.rs` | `TUNNEL_CONNECTION_TIMEOUT`；按连接类型选择预算；隧道预热数 ≤1；`get_or_connect`（single-flight + 30 秒失败冷却）；启动时隧道连接后台建池；日志耗时 |
-| `backend-rs/src/tunnel.rs` | 区分「握手超时」与其他错误，供上层生成分阶段提示 |
+| `backend-rs/src/pg/mod.rs` | `TUNNEL_CONNECTION_TIMEOUT`；按连接类型选择预算；隧道预热数 ≤1；`get_or_connect`（single-flight + 10 秒失败冷却）；启动时隧道连接后台建池；日志耗时 |
+| `backend-rs/src/tunnel.rs` | 不改（隧道握手失败已有独立的「隧道连接失败」提示） |
+| `backend-rs/src/routes/connections.rs` | 新建/重建隧道连接超时时返回分阶段提示 |
 | `backend-rs/src/services/connection_service.rs` | 已保存连接测试走 `get_or_connect` 并登记；临时测试整体计时；分阶段超时文案 |
 | `backend-rs/src/services/agent/mod.rs`、`llm_service.rs`、`db_explorer.rs`、`routes/custom_query.rs` | 使用 `get_or_connect` |
 | `backend-rs/src/main.rs` | 启动建池拆为直连同步、隧道后台 |
@@ -101,8 +102,6 @@
 4. 应用启动不再因隧道连接而多等待。
 5. 直连连接行为、超时和提示与现在一致。
 
-## 7. 待确认
+## 7. 已确认
 
-1. 隧道超时 30 秒是否合适（可选 20 / 30 / 60 秒）？
-2. 失败冷却 30 秒是否合适？
-3. 隧道连接只预热 1 条是否接受（会让第 2 个并发查询多一次握手延迟）？
+- 隧道超时 30 秒；失败冷却 10 秒；隧道连接只预热 1 条。

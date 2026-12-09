@@ -160,10 +160,20 @@ async fn create_connection(State(st): State<SharedState>, body: Bytes) -> ApiRes
         Err(e) => {
             store::connections::delete(&name).await?;
             st.tunnels.stop(&name).await;
-            return Err(ApiError::msg(400, format!("无法建立连接: {e}")));
+            return Err(ApiError::msg(400, format!("无法建立连接: {}", pool_error_detail(&e, &row))));
         }
     }
     created(svc::brief(&row, "disconnected"))
+}
+
+/// Error text for create/rebuild failures; tunnelled timeouts get a staged
+/// message instead of the (empty) timeout error.
+fn pool_error_detail(e: &crate::pg::PgError, row: &Row) -> String {
+    if e.is_timeout() && crate::pg::is_tunnel_row(row) {
+        crate::pg::TUNNEL_TIMEOUT_MESSAGE.to_string()
+    } else {
+        e.to_string()
+    }
 }
 
 async fn update_by_name(st: SharedState, name: &str, body: &[u8]) -> ApiResult<Response> {
@@ -208,7 +218,7 @@ async fn update_by_name(st: SharedState, name: &str, body: &[u8]) -> ApiResult<R
     };
     let row = store::connections::decrypt_password(row);
     if let Err(e) = st.pools.rebuild(name, &row).await {
-        return Err(ApiError::msg(400, format!("无法重建连接池: {e}")));
+        return Err(ApiError::msg(400, format!("无法重建连接池: {}", pool_error_detail(&e, &row))));
     }
     if !store::truthy(row.get("tunnel_mode")) {
         st.tunnels.stop(name).await;
