@@ -41,7 +41,7 @@ async fn execute_query(State(st): State<SharedState>, Path(name): Path<String>, 
     if !is_valid {
         return Err(ApiError::msg(400, result));
     }
-    let pool = st.pools.get(&name).await.map_err(|e| ApiError::msg(404, e))?;
+    let pool = st.pools.get_or_connect(&name).await.map_err(|e| ApiError::msg(404, e))?;
     let start = Instant::now();
     let q = pool
         .fetch_readonly(&result)

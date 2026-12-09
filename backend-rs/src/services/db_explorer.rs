@@ -33,7 +33,7 @@ impl From<PgError> for DbError {
 }
 
 pub async fn get_pool(pools: &Pools, name: &str) -> Result<Pool, DbError> {
-    pools.get(name).await.map_err(DbError::Value)
+    pools.get_or_connect(name).await.map_err(DbError::Value)
 }
 
 /// `[dict(r) for r in rows]` with `jsonable_encoder` values.

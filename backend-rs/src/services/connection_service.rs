@@ -82,24 +82,40 @@ pub async fn test_single_connection(pools: &Pools, name: &str) -> anyhow::Result
         }
         return Ok(m);
     }
-    let Some(row) = store::connections::get_by_name(name).await? else {
+    if store::connections::get_by_name(name).await?.is_none() {
         let mut m = Map::new();
         m.insert("name".into(), json!(name));
         m.extend(error_result(format!("连接 '{name}' 不存在或未配置")));
         return Ok(m);
+    }
+    // No pool yet (e.g. startup failure): create and register it so a
+    // successful test makes the connection usable right away.
+    let start = Instant::now();
+    let mut m = Map::new();
+    m.insert("name".into(), json!(name));
+    let res = match pools.connect_now(name).await {
+        Ok(pool) => pool.fetch("SELECT 1", &[]).await.map_err(|e| crate::pg::describe_connect_error(&e, false)),
+        Err(msg) => Err(msg),
     };
-    let params = store::connections::decrypt_password(row);
-    let mut result = test_temp_connection(pools, params).await;
-    result.insert("name".into(), json!(name));
-    Ok(result)
+    match res {
+        Ok(_) => {
+            m.insert("status".into(), json!("connected"));
+            m.insert("message".into(), json!("连接成功"));
+            m.insert("latency_ms".into(), latency_since(start));
+        }
+        Err(msg) => m.extend(error_result(msg)),
+    }
+    Ok(m)
 }
 
 /// `test_temp_connection`: tunnelled params go through an ephemeral bridge.
 pub async fn test_temp_connection(pools: &Pools, mut params: Row) -> Map<String, Value> {
     let start = Instant::now();
     let mut temp_key: Option<String> = None;
-    let res: Result<(), crate::pg::PgError> = async {
-        if store::truthy(params.get("tunnel_mode")) {
+    let tunnel = crate::pg::is_tunnel_row(&params);
+    let budget = crate::pg::connection_budget(&params);
+    let work = async {
+        if tunnel {
             let key = format!("temp-test-{}", uuid::Uuid::new_v4().simple());
             temp_key = Some(key.clone());
             let tport = match params.get("tunnel_port") {
@@ -127,12 +143,22 @@ pub async fn test_temp_connection(pools: &Pools, mut params: Row) -> Map<String,
             params.insert("ssl_mode".into(), json!("disable"));
             params.insert("tunnel_mode".into(), json!(0));
         }
-        let pool = pools.create_pool_from_row(&params).await?;
+        let pool = if tunnel {
+            pools.create_pool_via_local_tunnel(&params).await?
+        } else {
+            pools.create_pool_from_row(&params).await?
+        };
         let r = pool.fetch("SELECT 1", &[]).await;
         pool.close().await;
         r.map(|_| ())
-    }
-    .await;
+    };
+    // Tunnelled tests time probe + pool creation as a whole; direct tests
+    // keep the per-attempt timeout inside `create_pool_from_row`.
+    let res: Result<(), crate::pg::PgError> = if tunnel {
+        tokio::time::timeout(budget, work).await.unwrap_or_else(|_| Err(crate::pg::PgError(String::new())))
+    } else {
+        work.await
+    };
     if let Some(k) = &temp_key {
         pools.tunnels().stop(k).await;
     }
@@ -144,14 +170,7 @@ pub async fn test_temp_connection(pools: &Pools, mut params: Row) -> Map<String,
             m.insert("latency_ms".into(), latency_since(start));
             m
         }
-        Err(e) if e.is_timeout() => {
-            error_result("连接超时：无法在 10 秒内连接到数据库，请检查网络或主机地址".to_string())
-        }
-        Err(e) => {
-            let msg = format!("连接失败: {e}");
-            let msg = crate::util::pystr::py_strip(&msg);
-            error_result(if msg.is_empty() { "连接失败".to_string() } else { msg.to_string() })
-        }
+        Err(e) => error_result(crate::pg::describe_connect_error(&e, tunnel)),
     }
 }
 
