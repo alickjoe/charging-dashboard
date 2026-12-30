@@ -65,7 +65,7 @@ const components: Components = {
     </blockquote>
   ),
   a: ({ node, children, ...props }) => (
-    <a {...props} target="_blank" rel="noopener noreferrer" style={{ color: '#1890ff' }}>
+    <a {...props} target="_blank" rel="noopener noreferrer" style={{ color: 'var(--teal)' }}>
       {children}
     </a>
   ),

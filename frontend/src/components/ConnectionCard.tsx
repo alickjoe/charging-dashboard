@@ -23,21 +23,26 @@ interface ConnectionCardProps {
   onEdit: (conn: ConnectionInfo) => void;
 }
 
-export default function ConnectionCard({ connection, onEdit }: ConnectionCardProps) {
+export function ConnectionStatus({ connection }: { connection: ConnectionInfo }) {
+  const { t } = useTranslation();
+  const status = connection.status;
+  const icon = status === 'connected' ? <CheckCircleOutlined />
+    : status === 'error' ? <CloseCircleOutlined /> : <QuestionCircleOutlined />;
+  const colors: Record<string, string> = { connected: 'green', disconnected: 'orange', error: 'red' };
+  return (
+    <Space wrap size={4}>
+      {connection.tunnel_mode && <Tag>{t('connection.tunnelBadge')}</Tag>}
+      <Tag icon={icon} color={colors[status]}>{t(`status.${status}`, t('status.unknown'))}</Tag>
+    </Space>
+  );
+}
+
+export function ConnectionActions({ connection, onEdit }: ConnectionCardProps) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [testing, setTesting] = useState(false);
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const toast = useToast();
-
-  const statusConfig: Record<string, { color: string; icon: React.ReactNode; text: string }> = {
-    connected: { color: 'green', icon: <CheckCircleOutlined />, text: t('status.connected') },
-    disconnected: { color: 'orange', icon: <QuestionCircleOutlined />, text: t('status.disconnected') },
-    error: { color: 'red', icon: <CloseCircleOutlined />, text: t('status.error') },
-    unknown: { color: 'default', icon: <QuestionCircleOutlined />, text: t('status.unknown') },
-  };
-
-  const status = statusConfig[connection.status] ?? statusConfig.unknown;
 
   const handleTest = async () => {
     setTesting(true);
@@ -88,70 +93,41 @@ export default function ConnectionCard({ connection, onEdit }: ConnectionCardPro
   };
 
   return (
-    <Card
-      title={connection.label}
-      extra={
-        <Space size={4}>
-          {connection.tunnel_mode && (
-            <Tag color="purple">{t('connection.tunnelBadge')}</Tag>
-          )}
-          <Tag icon={status.icon} color={status.color}>
-            {status.text}
-          </Tag>
-        </Space>
-      }
-      style={{ width: '100%' }}
-    >
-      <Space direction="vertical" style={{ width: '100%' }}>
-        <div>
-          <strong>{t('connection.host')}</strong>{connection.host}:{connection.port}
-        </div>
-        <div>
-          <strong>{t('connection.database')}</strong>{connection.database}
-        </div>
+    <Space size={4} wrap>
+      <Button type="link" size="small" icon={<EyeOutlined />} onClick={handleBrowse}
+        title={t('connection.browse')} aria-label={t('connection.browse')} />
+      <Button type="link" size="small" icon={<CodeOutlined />} onClick={handleQuery}
+        title={t('workspace.sql')}>SQL</Button>
+      <Button type="text" size="small" icon={<ReloadOutlined />} loading={testing} onClick={handleTest}
+        title={t('connection.test')} aria-label={t('connection.test')} />
+      <Button type="text" size="small" icon={<EditOutlined />} onClick={handleEdit}
+        title={t('common.edit')} aria-label={t('common.edit')} />
+      <Popconfirm
+        title={t('connection.deleteConfirm')}
+        description={t('connection.deleteDesc')}
+        onConfirm={handleDelete}
+        okText={t('common.delete')}
+        cancelText={t('common.cancel')}
+        okButtonProps={{ danger: true }}
+      >
+        <Button danger type="text" size="small" icon={<DeleteOutlined />}
+          title={t('common.delete')} aria-label={t('common.delete')} />
+      </Popconfirm>
+    </Space>
+  );
+}
+
+export default function ConnectionCard({ connection, onEdit }: ConnectionCardProps) {
+  const { t, i18n } = useTranslation();
+  return (
+    <Card size="small" title={connection.name} extra={<ConnectionStatus connection={connection} />}>
+      <Space direction="vertical" style={{ overflowWrap: 'anywhere', width: '100%' }}>
+        <div>{t('connection.host')}{connection.host}:{connection.port}</div>
+        <div>{t('connection.database')}{connection.database}</div>
         {connection.last_checked && (
-          <div>
-            <strong>{t('connection.lastChecked')}</strong>
-            {new Date(connection.last_checked).toLocaleString(i18n.language === 'zh' ? 'zh-CN' : 'en-US')}
-          </div>
+          <div>{t('connection.lastChecked')}{new Date(connection.last_checked).toLocaleString(i18n.language)}</div>
         )}
-        <Space wrap style={{ marginTop: 8 }}>
-          <Button
-            type="primary"
-            icon={<EyeOutlined />}
-            onClick={handleBrowse}
-          >
-            {t('connection.browse')}
-          </Button>
-          <Button
-            icon={<CodeOutlined />}
-            onClick={handleQuery}
-          >
-            {t('customQuery.title')}
-          </Button>
-          <Button
-            icon={testing ? undefined : <ReloadOutlined />}
-            onClick={handleTest}
-            loading={testing}
-          >
-            {t('connection.test')}
-          </Button>
-          <Button icon={<EditOutlined />} onClick={handleEdit}>
-            {t('common.edit')}
-          </Button>
-          <Popconfirm
-            title={t('connection.deleteConfirm')}
-            description={t('connection.deleteDesc')}
-            onConfirm={handleDelete}
-            okText={t('common.delete')}
-            cancelText={t('common.cancel')}
-            okButtonProps={{ danger: true }}
-          >
-            <Button danger icon={<DeleteOutlined />}>
-              {t('common.delete')}
-            </Button>
-          </Popconfirm>
-        </Space>
+        <ConnectionActions connection={connection} onEdit={onEdit} />
       </Space>
     </Card>
   );

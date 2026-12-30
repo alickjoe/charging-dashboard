@@ -162,11 +162,9 @@ export default function SkillsPage() {
 
       {/* ─── Left: Skills List ─── */}
       {sidebarVisible && (
-      <div style={{
-        width: 280, minWidth: 280,
-        borderRight: '1px solid #f0f0f0',
+      <div className="tool-panel" style={{
+        width: 248, minWidth: 248,
         display: 'flex', flexDirection: 'column',
-        background: '#fafafa',
       }}>
         <div style={{ padding: '12px 16px', borderBottom: '1px solid #f0f0f0' }}>
           <Button
@@ -195,8 +193,8 @@ export default function SkillsPage() {
                 style={{
                   padding: '10px 16px',
                   cursor: 'pointer',
-                  background: selectedId === skill.id ? '#e6f4ff' : 'transparent',
-                  borderLeft: selectedId === skill.id ? '3px solid #1890ff' : '3px solid transparent',
+                  background: selectedId === skill.id ? 'var(--wash)' : 'transparent',
+                  borderLeft: selectedId === skill.id ? '3px solid var(--teal)' : '3px solid transparent',
                   transition: 'background 0.2s',
                 }}
                 onMouseEnter={(e) => {
@@ -252,7 +250,7 @@ export default function SkillsPage() {
 
       {/* ─── Right: Edit Form ─── */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px' }}>
-        <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <Text strong style={{ fontSize: 16 }}>
             {selectedId ? t('skills.edit') : t('skills.newSkill')}
           </Text>

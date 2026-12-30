@@ -63,8 +63,8 @@ export default function ChartRenderer({ data, chartType, loading }: ChartRendere
             key={ds.label}
             type="monotone"
             dataKey={ds.label}
-            fill={chartType === 'bar' ? '#1677ff' : undefined}
-            stroke="#1677ff"
+            fill={chartType === 'bar' ? 'var(--teal)' : undefined}
+            stroke="var(--teal)"
           />
         ))}
       </ChartComponent>

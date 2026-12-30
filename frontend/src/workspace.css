@@ -1,0 +1,108 @@
+:root {
+  --teal: #087b70;
+  --wash: #e4f3ef;
+  --line: #dfe7e6;
+  --muted: #52686b;
+}
+
+.rail, .workspace {
+  display: flex;
+  flex-direction: column;
+}
+.rail { min-height: 100%; }
+.brand, .workspace-bar, .page-heading, .source-tools, .assistant-link, .editor-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.brand {
+  height: 72px;
+  justify-content: center;
+  font-size: 17px;
+  font-weight: 650;
+  white-space: nowrap;
+  color: white;
+}
+.brand .anticon { color: #79dfc8; font-size: 23px; }
+.rail .ant-menu-item-group-title {
+  padding: 22px 24px 8px;
+  font-size: 11px;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+}
+.rail .language.ant-btn { margin: auto 8px 12px; color: #b8cbcc; }
+.rail .language.ant-btn:hover { color: #79dfc8; background: #24474a; }
+.workspace-bar, .page-heading, .editor-bar { justify-content: space-between; }
+.workspace-bar {
+  padding: 10px 24px;
+  color: var(--muted);
+  background: white;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.workspace-bar b { color: #203337; }
+.workspace-bar b::before { content: '/'; margin: 0 12px; color: #819694; }
+.workspace-bar kbd { color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+.workspace { margin: 20px 24px; overflow: hidden; }
+.surface, .sources, .metrics > div {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.surface { padding: 14px; }
+.page-heading { margin-bottom: 18px; flex-wrap: wrap; }
+.page-heading h2 { margin: 0; font-size: 24px; font-weight: 650; }
+.metrics, .connection-grid { display: grid; gap: 16px; }
+.metrics { grid-template-columns: repeat(3, 1fr); }
+.metrics > div { padding: 16px 20px; color: var(--muted); font-size: 13px; }
+.metrics strong { display: block; font: 600 30px/1.4 "Segoe UI", sans-serif; color: #203337; }
+.metrics > div:nth-child(2) strong { color: var(--teal); }
+.metrics > div:last-child strong { color: #986020; }
+.assistant-link {
+  margin: 16px 0;
+  padding: 18px 20px;
+  background: linear-gradient(105deg, #dff2ec, #edf6f5);
+  border: 1px solid #c5e4dc;
+  border-radius: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.assistant-link > .anticon { color: var(--teal); font-size: 26px; }
+.assistant-link strong { font-size: 16px; color: #164b44; }
+.assistant-link b { margin-left: auto; white-space: nowrap; color: var(--teal); }
+.assistant-link:hover { border-color: var(--teal); color: #164b44; }
+.sources { overflow: hidden; }
+.source-tools { padding: 16px; flex-wrap: wrap; }
+.source-tools strong { font-size: 16px; margin-right: auto; }
+.source-tools .ant-input-affix-wrapper { flex: 1 1 210px; max-width: 360px; }
+.endpoint { color: var(--muted); font: 12px/1.7 Consolas, monospace; }
+.connection-grid { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); padding: 0 16px 16px; }
+.editor-bar { margin-bottom: 8px; font: 13px Consolas, monospace; color: var(--muted); }
+.sql-dark.ant-input {
+  background: #11151c;
+  border-color: #303844;
+  color: #d6e7eb;
+  caret-color: #79dfc8;
+  color-scheme: dark;
+}
+.sql-dark.ant-input::placeholder { color: #9aabbc; }
+.sql-dark.ant-input:focus { border-color: var(--teal); }
+.tool-panel { background: #f7f9f9; border-right: 1px solid var(--line); }
+.tool-panel .ant-list-item:hover { background: #edf5f4; }
+.chat-feed { background: radial-gradient(ellipse at 50% 20%, #e2f2ef, transparent 70%), #f6f9f9; }
+.welcome { text-align: center; margin: auto; padding: 26px 0; color: var(--muted); }
+.welcome > .anticon { padding: 14px; font-size: 28px; background: var(--teal); color: white; border-radius: 16px; }
+.welcome h2 { font-size: 24px; color: #203337; margin: 14px 0 6px; }
+.prompts { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 24px; }
+.prompts .ant-btn { white-space: normal; height: auto; padding: 12px; }
+@media (max-width: 767px) {
+  .workspace { margin: 8px; }
+  .workspace-bar, .surface, .source-tools, .assistant-link, .metrics > div { padding: 8px; }
+  .workspace-bar { flex-wrap: wrap; gap: 2px; }
+  .workspace-bar kbd, .assistant-link > .anticon { display: none; }
+  .metrics { gap: 5px; }
+  .metrics strong { font-size: 22px; }
+  .page-heading h2 { font-size: 20px; }
+  .source-tools { gap: 6px; }
+  .assistant-link { flex-wrap: wrap; }
+}

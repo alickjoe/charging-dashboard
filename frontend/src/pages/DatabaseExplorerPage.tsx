@@ -230,7 +230,7 @@ export default function DatabaseExplorerPage() {
         style={{ marginBottom: 16 }}
       />
 
-      <Space style={{ marginBottom: 16, width: '100%', justifyContent: 'space-between' }}>
+      <Space wrap style={{ marginBottom: 16, width: '100%', justifyContent: 'space-between' }}>
         <Space>
           <span>{t('database.schema')}</span>
           {schemasLoading ? (
@@ -280,8 +280,10 @@ export default function DatabaseExplorerPage() {
         {sidebarVisible && (
         <Card
           title={t('database.tables', { count: tables?.length || 0 })}
-          style={{ width: 280, flexShrink: 0 }}
-          bodyStyle={{ padding: 0 }}
+          className="tool-panel"
+          size="small"
+          style={{ width: 248, flexShrink: 0 }}
+          styles={{ body: { padding: 0 } }}
         >
           {tablesLoading ? (
             <div style={{ textAlign: 'center', padding: 40 }}>
@@ -294,10 +296,10 @@ export default function DatabaseExplorerPage() {
                 <List.Item
                   onClick={() => handleTableClick(table.table_name)}
                   style={{
-                    padding: '12px 16px',
+                    padding: '8px 12px',
                     cursor: 'pointer',
                     background:
-                      selectedTable === table.table_name ? '#e6f4ff' : undefined,
+                      selectedTable === table.table_name ? 'var(--wash)' : undefined,
                   }}
                 >
                   <List.Item.Meta
