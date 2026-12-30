@@ -57,6 +57,12 @@ function main() {
   if (!fs.existsSync(path.join(vendorDir, 'frontend-dist', 'index.html'))) {
     throw new Error('vendor/frontend-dist 组装失败');
   }
+  // GitHub Copilot sidecar script. Its SDK (@microsoft/copilot-sdk, an
+  // optionalDependency of this package) is installed by npm from the
+  // registry and resolves from vendor/copilot up to this package's node_modules.
+  const bridgeSrc = path.join(repoRoot, 'backend-rs', 'sidecar', 'copilot', 'bridge.mjs');
+  fs.mkdirSync(path.join(vendorDir, 'copilot'), { recursive: true });
+  fs.copyFileSync(bridgeSrc, path.join(vendorDir, 'copilot', 'bridge.mjs'));
 
   // 3. npm pack
   console.log('[3/3] Packing aidbquery tarball...');

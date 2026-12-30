@@ -100,7 +100,11 @@ async function newClient(req) {
   if (!nodeSupported()) {
     throw new BridgeError('NODE_TOO_OLD', `Node.js ${process.versions.node} is too old; GitHub Copilot needs ${MIN_NODE}+`);
   }
-  sdk ??= await import('@microsoft/copilot-sdk');
+  try {
+    sdk ??= await import('@microsoft/copilot-sdk');
+  } catch (err) {
+    throw new BridgeError('SIDECAR_MISSING', `@microsoft/copilot-sdk is not installed (${err?.code || err?.message})`);
+  }
   mkdirSync(req.home, { recursive: true });
   return new sdk.CopilotClient({
     mode: 'empty',

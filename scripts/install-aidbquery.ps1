@@ -295,6 +295,15 @@ if (-not $runtimeVersion -or ($installedVersion -ne $runtimeVersion)) {
 }
 if (-not (Test-Path $adqCmd)) { Die "adq.cmd not found at $adqCmd - unexpected npm layout." }
 
+# The GitHub Copilot SDK is an optional dependency: the app works without it,
+# only the GitHub Copilot provider is unavailable.
+$copilotSdk = Join-Path $prefix "node_modules\$NpmPackage\node_modules\@microsoft\copilot-sdk\package.json"
+if (Test-Path $copilotSdk) {
+  Ok "GitHub Copilot SDK $(Get-PackageVersion (Split-Path -Parent $copilotSdk)) installed."
+} else {
+  Warn 'GitHub Copilot SDK (@microsoft/copilot-sdk) was not installed; the GitHub Copilot provider is unavailable. Re-run this script to retry.'
+}
+
 # ---------------------------------------------------------------------------
 Info 'Step 4/5: Creating shortcuts ...'
 # ---------------------------------------------------------------------------

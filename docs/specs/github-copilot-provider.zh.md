@@ -65,7 +65,7 @@
 
 ## 7. 打包与运行环境
 
-- `scripts/build-runtime.ps1` 将 sidecar（`npm ci --omit=dev --ignore-scripts`，只安装 win32-x64 运行时）打入 `aidbquery-runtime-win32-x64`，并校验 `copilot-sdk`、`runtime.node` 等文件；运行时包约增加 250 MB（解压后；压缩包约 95 MB）。
+- 分发方式：`@microsoft/copilot-sdk@2.0.16` 是主包 `aidbquery` 的 **optionalDependency**，由 npm 直接从官方源安装（含 win32-x64 运行时，约 245 MB 解压后），`desktop/scripts/pack.js` 把 `bridge.mjs` 复制到主包 `vendor/copilot/`，启动器通过 `AIDBQUERY_COPILOT_SIDECAR` 告诉后端；Node 从 `vendor/copilot` 向上解析到主包的 `node_modules`。不打入 `aidbquery-runtime-win32-x64`：npm 对单个包有体积上限，0.4.0 首次发布时运行时包 228 MB 被拒（413），因此运行时包保持原样。SDK 安装失败不影响应用，只是 Copilot 不可用（bridge 返回 `SIDECAR_MISSING`），安装脚本会给出提示。
 - SDK 需要 Node.js `^20.19.0 || >=22.12.0`。安装脚本：本机 Node < 18 时按原逻辑安装便携版并加入 PATH；本机 Node ≥ 18 但不满足 Copilot 要求时，只下载私有便携版并设置用户变量 `AIDBQUERY_NODE`，**不修改 PATH**。
 - `adq doctor` 增加 GitHub Copilot 可用性检查（缺文件或 Node 过低时提示，不算失败）。
 - Electron 中 `window.open` / 新窗口链接改为用系统浏览器打开，以便复用浏览器里的 GitHub 与企业 SSO 会话。
@@ -84,4 +84,4 @@
 4. AI 查询：工具调用产生 SQL 与结果事件，返回结论；追问能使用上一轮上下文；停止查询会终止 sidecar。
 5. 退出登录后再查询，提示重新登录；在 OpenAI / GenAI Hub 与 Copilot 之间切换配置后，原有字段、refresh token 和登录缓存正确清理。
 6. 令牌续期：即将过期时自动续期且新令牌对持久化（refresh token 加密存储）；并发请求只续期一次；refresh token 被拒绝时退出登录；不过期令牌不触发续期。
-7. 运行时包包含 sidecar 文件；`adq doctor` 正确报告 Copilot 可用性；Node 18–20.18 的环境安装后 PATH 不变、`AIDBQUERY_NODE` 指向私有 Node。
+7. 主包 tarball 含 `vendor/copilot/bridge.mjs` 并声明 SDK 可选依赖；全局安装后 SDK 可从 bridge 解析；`adq doctor` 正确报告 Copilot 可用性；Node 18–20.18 的环境安装后 PATH 不变、`AIDBQUERY_NODE` 指向私有 Node。
