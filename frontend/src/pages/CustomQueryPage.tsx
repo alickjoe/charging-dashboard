@@ -46,6 +46,7 @@ export default function CustomQueryPage() {
   const queryClient = useQueryClient();
 
   const [sql, setSql] = useState('');
+  const [darkEditor, setDarkEditor] = useState(true);
   const [queryName, setQueryName] = useState('');
   const [currentQueryId, setCurrentQueryId] = useState<number | null>(null);
   const [executing, setExecuting] = useState(false);
@@ -308,8 +309,10 @@ export default function CustomQueryPage() {
         {sidebarVisible && (
         <Card
           title={t('customQuery.savedQueries')}
-          style={{ width: 280, flexShrink: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
-          bodyStyle={{ padding: 0, flex: 1, overflow: 'hidden' }}
+          className="tool-panel"
+          size="small"
+          style={{ width: 248, flexShrink: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+          styles={{ body: { padding: 0, flex: 1, overflow: 'auto' } }}
           extra={
             <Button
               type="text"
@@ -336,7 +339,7 @@ export default function CustomQueryPage() {
                     padding: '8px 16px',
                     cursor: 'pointer',
                     background:
-                      currentQueryId === q.id ? '#e6f4ff' : undefined,
+                      currentQueryId === q.id ? 'var(--wash)' : undefined,
                   }}
                   actions={[
                     <Popconfirm
@@ -400,8 +403,15 @@ export default function CustomQueryPage() {
             />
 
             {/* SQL Editor */}
+            <div className="editor-bar">
+              <strong>SQL · {connectionName}</strong>
+              <Button size="small" onClick={() => setDarkEditor(!darkEditor)}>
+                {t(darkEditor ? 'workspace.light' : 'workspace.dark')}
+              </Button>
+            </div>
             <div style={{ position: 'relative' }}>
               <TextArea
+                className={darkEditor ? 'sql-dark' : undefined}
                 ref={textareaRef}
                 value={sql}
                 onChange={(e) => {
@@ -472,7 +482,7 @@ export default function CustomQueryPage() {
                         cursor: 'pointer',
                         fontSize: 13,
                         fontFamily: 'Consolas, "Courier New", monospace',
-                        background: idx === activeSuggestionIdx ? '#e6f4ff' : undefined,
+                        background: idx === activeSuggestionIdx ? 'var(--wash)' : undefined,
                         display: 'flex',
                         justifyContent: 'space-between',
                         alignItems: 'center',
@@ -506,7 +516,7 @@ export default function CustomQueryPage() {
             </div>
 
             {/* Action Buttons */}
-            <Space>
+            <Space wrap>
               <Button
                 type="primary"
                 icon={<PlayCircleOutlined />}

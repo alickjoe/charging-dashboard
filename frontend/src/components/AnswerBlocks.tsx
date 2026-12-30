@@ -107,7 +107,7 @@ function BlockView({ block }: { block: StreamBlock }) {
       return (
         <div style={{ marginBottom: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-            <CodeOutlined style={{ color: '#1890ff' }} />
+            <CodeOutlined style={{ color: 'var(--teal)' }} />
             <Text strong style={{ fontSize: 13 }}>{t('block.sqlQuery')}</Text>
           </div>
           <Paragraph

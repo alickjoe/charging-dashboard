@@ -1,4 +1,4 @@
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route } from 'react-router-dom';
 import Layout from './components/Layout';
 import FirstRunGuide from './components/FirstRunGuide';
 import ConnectionListPage from './pages/ConnectionListPage';
@@ -14,7 +14,7 @@ function App() {
     <FirstRunGuide>
       <Layout>
         <Routes>
-          <Route path="/" element={<Navigate to="/connections" replace />} />
+          <Route path="/" element={<ConnectionListPage overview />} />
           <Route path="/connections" element={<ConnectionListPage />} />
           <Route path="/llm-configs" element={<LLMConfigPage />} />
           <Route path="/nl-query" element={<NLQueryPage />} />

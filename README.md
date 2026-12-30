@@ -5,7 +5,7 @@ AI 数据库查询工具 — 多数据源 PostgreSQL 数据库浏览器与图表
 ## 技术栈
 
 - **后端**: Python FastAPI + asyncpg
-- **前端**: React 19 + TypeScript + Vite + Ant Design + Recharts
+- **前端**: React 19 + TypeScript + Vite + Ant Design + Recharts · [工作台 UI 规范](docs/specs/fusion-workspace-ui.md)
 - **部署**: Docker Compose / Windows exe 安装包 / npm 桌面版（独立窗口）
 
 ## 快速开始

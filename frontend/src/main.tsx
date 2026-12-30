@@ -9,6 +9,7 @@ import App from './App';
 import './i18n';
 import { useLanguageStore } from './i18n/store';
 import { ToastProvider } from './components/Toast';
+import './workspace.css';
 
 // Prevent body-level scrolling
 document.body.style.margin = '0';
@@ -36,7 +37,28 @@ const queryClient = new QueryClient({
 function LocaleWrapper({ children }: { children: React.ReactNode }) {
   const language = useLanguageStore((s) => s.language);
   const antdLocale = useMemo(() => (language === 'zh' ? zhCN : enUS), [language]);
-  return <ConfigProvider locale={antdLocale}><AntdApp>{children}</AntdApp></ConfigProvider>;
+  return (
+    <ConfigProvider locale={antdLocale} theme={{
+      token: {
+        colorPrimary: '#087b70', colorInfo: '#087b70', colorText: '#203337',
+        colorTextSecondary: '#52686b', colorBgLayout: '#f3f5f5',
+        colorBorderSecondary: '#dfe7e6', borderRadius: 6,
+        fontFamily: '"Segoe UI", "Microsoft YaHei", sans-serif',
+      },
+      components: {
+        Layout: { siderBg: '#16282c', triggerBg: '#16282c', triggerColor: '#79dfc8' },
+        Menu: {
+          darkItemBg: '#16282c', darkItemColor: '#b8cbcc',
+          darkItemSelectedBg: '#24474a', darkItemSelectedColor: '#79dfc8',
+          darkItemHoverBg: '#203c40', darkGroupTitleColor: '#93acad',
+        },
+        Table: { headerBg: '#f6f9f8', rowHoverBg: '#eff8f6' },
+        Button: { primaryShadow: 'none' },
+      },
+    }}>
+      <AntdApp>{children}</AntdApp>
+    </ConfigProvider>
+  );
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

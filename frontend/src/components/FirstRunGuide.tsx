@@ -51,11 +51,11 @@ export default function FirstRunGuide({ children }: { children: React.ReactNode 
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          background: '#f5f5f5',
+          background: '#f3f5f5',
         }}
       >
         <Result
-          icon={<RocketOutlined style={{ color: '#1677ff' }} />}
+          icon={<RocketOutlined style={{ color: 'var(--teal)' }} />}
           title={t('setup.title')}
           subTitle={t('setup.subtitle')}
           extra={[

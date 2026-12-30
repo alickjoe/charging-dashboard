@@ -451,7 +451,6 @@ export default function NLQueryPage() {
   const canSend = !!conn && !!llmId && !!effectiveQuestion && !querying;
 
   // ── Conversation info for header ──
-  const labelOf = (name: string) => availableConns.find((c) => c.name === name)?.label || name;
   // DB scope tags: "<connection name>: <schema list>" (schema list = allSchemas when unfiltered)
   const dbScopeTags = (() => {
     const selections: ConnectionSchemaSelection[] = activeConvMeta
@@ -518,11 +517,9 @@ export default function NLQueryPage() {
 
       {/* ─── Left Sidebar: Conversation List ─── */}
       {sidebarVisible && (
-      <div style={{
-        width: 300, minWidth: 300,
-        borderRight: '1px solid #f0f0f0',
+      <div className="tool-panel" style={{
+        width: 248, minWidth: 248,
         display: 'flex', flexDirection: 'column',
-        background: '#fafafa',
       }}>
         <div style={{ padding: '12px 16px', borderBottom: '1px solid #f0f0f0' }}>
           <Button
@@ -554,8 +551,8 @@ export default function NLQueryPage() {
                 style={{
                   padding: '10px 16px',
                   cursor: 'pointer',
-                  background: activeConvId === conv.id ? '#e6f4ff' : 'transparent',
-                  borderLeft: activeConvId === conv.id ? '3px solid #1890ff' : '3px solid transparent',
+                  background: activeConvId === conv.id ? 'var(--wash)' : 'transparent',
+                  borderLeft: activeConvId === conv.id ? '3px solid var(--teal)' : '3px solid transparent',
                   transition: 'background 0.2s',
                 }}
                 onMouseEnter={(e) => {
@@ -635,7 +632,7 @@ export default function NLQueryPage() {
         {/* Header */}
         <div style={{
           padding: '12px 24px', borderBottom: '1px solid #f0f0f0',
-          background: '#fff', display: 'flex', alignItems: 'center', gap: 16,
+          background: '#fff', display: 'flex', alignItems: 'center', gap: 16, overflowX: 'auto',
         }}>
           {activeConvMeta ? (
             <>
@@ -688,7 +685,7 @@ export default function NLQueryPage() {
                   maxTagCount={2}
                   options={availableConns.map((c: ConnectionInfo) => ({
                     value: c.name,
-                    label: `${c.label} (${c.database})`,
+                    label: `${c.name} (${c.database})`,
                   }))}
                   notFoundContent={loadingConns ? <Spin size="small" /> : t('chat.noConnections')}
                 />
@@ -714,7 +711,7 @@ export default function NLQueryPage() {
                       if (schemas.length === 0 && !loading) {
                         return (
                           <Text key={c} type="secondary" style={{ fontSize: 12 }}>
-                            {t('chat.schemasLoadFailed', { db: labelOf(c) })}
+                            {t('chat.schemasLoadFailed', { db: c })}
                           </Text>
                         );
                       }
@@ -722,7 +719,7 @@ export default function NLQueryPage() {
                         <Select
                           key={c}
                           mode="multiple"
-                          placeholder={`${labelOf(c)} · ${t('chat.allSchemas')}`}
+                          placeholder={`${c} · ${t('chat.allSchemas')}`}
                           value={schemaFilters[c] || []}
                           onChange={(v: string[]) => setSchemaFilters((prev) => ({ ...prev, [c]: v }))}
                           loading={loading}
@@ -741,23 +738,26 @@ export default function NLQueryPage() {
         </div>
 
         {/* Messages Area */}
-        <div ref={messagesContainerRef} style={{
+        <div className="chat-feed" ref={messagesContainerRef} style={{
           flex: 1, overflowY: 'auto', padding: '16px 24px',
-          background: '#f5f5f5',
           position: 'relative',
           display: 'flex',
           flexDirection: 'column',
         }}>
           {displayMessages.length === 0 && visibleStreams.length === 0 && (
-            <div style={{
-              textAlign: 'center', paddingTop: 80, color: '#bbb',
-            }}>
-              <BarChartOutlined style={{ fontSize: 48, marginBottom: 16 }} />
-              <div style={{ fontSize: 16 }}>
-                {activeConvId
-                  ? t('chat.emptyContinue')
-                  : t('chat.emptyNew')}
-              </div>
+            <div className="welcome">
+              <BarChartOutlined />
+              <h2>{t('workspace.welcome')}</h2>
+              <div>{t(activeConvId ? 'chat.emptyContinue' : 'chat.emptyNew')}</div>
+              {!activeConvId && !question && !querying && (
+                <div className="prompts">
+                  {['tables', 'trend', 'ranking'].map(key => (
+                    <Button key={key} onClick={() => setQuestion(t(`workspace.${key}`))}>
+                      {t(`workspace.${key}`)}
+                    </Button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -801,7 +801,7 @@ export default function NLQueryPage() {
                     width: 26,
                     height: 26,
                     borderRadius: '50%',
-                    background: activeAnchor === msg.id ? '#1890ff' : '#f0f0f0',
+                    background: activeAnchor === msg.id ? 'var(--teal)' : '#f0f0f0',
                     color: activeAnchor === msg.id ? '#fff' : '#888',
                     display: 'flex',
                     alignItems: 'center',
@@ -814,8 +814,8 @@ export default function NLQueryPage() {
                   }}
                   onMouseEnter={(e) => {
                     if (activeAnchor !== msg.id) {
-                      (e.currentTarget as HTMLElement).style.background = '#e6f4ff';
-                      (e.currentTarget as HTMLElement).style.color = '#1890ff';
+                      (e.currentTarget as HTMLElement).style.background = 'var(--wash)';
+                      (e.currentTarget as HTMLElement).style.color = 'var(--teal)';
                     }
                   }}
                   onMouseLeave={(e) => {
@@ -839,7 +839,7 @@ export default function NLQueryPage() {
               <div id={`msg-${msg.id}`} data-msg-id={msg.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', marginBottom: 8 }}>
                 <div style={{
                   maxWidth: 'calc(100% - 40px)',
-                  background: '#1890ff', color: '#fff',
+                  background: 'var(--teal)', color: '#fff',
                   borderRadius: '12px 12px 4px 12px',
                   padding: '10px 16px',
                   fontSize: 14,
@@ -911,7 +911,7 @@ export default function NLQueryPage() {
               <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
                 <div style={{
                   maxWidth: 'calc(100% - 40px)',
-                  background: '#1890ff', color: '#fff',
+                  background: 'var(--teal)', color: '#fff',
                   borderRadius: '12px 12px 4px 12px',
                   padding: '10px 16px',
                   fontSize: 14,

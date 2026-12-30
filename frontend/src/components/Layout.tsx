@@ -1,180 +1,110 @@
-import { useState, useMemo } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
-import { Layout as AntLayout, Menu, Button, Space, theme } from 'antd';
+import { useEffect, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { Alert, Button, Layout as Shell, Menu, Modal, Select } from 'antd';
 import {
-  LinkOutlined,
-  RobotOutlined,
-  SearchOutlined,
-  BulbOutlined,
+  AppstoreOutlined, BulbOutlined, CodeOutlined, DatabaseOutlined,
+  GlobalOutlined, RobotOutlined, SearchOutlined, SettingOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { useLanguageStore } from '../i18n/store';
-import i18next from '../i18n';
+import { fetchConnections } from '../api/connections';
 
-const { Sider, Content, Header } = AntLayout;
-
-interface LayoutProps {
-  children: React.ReactNode;
-}
-
-export default function Layout({ children }: LayoutProps) {
-  const [collapsed, setCollapsed] = useState(false);
+export default function Layout({ children }: { children: React.ReactNode }) {
+  const { t, i18n } = useTranslation();
+  const { language, setLanguage } = useLanguageStore();
   const navigate = useNavigate();
-  const location = useLocation();
-  const { token } = theme.useToken();
-  const { t } = useTranslation();
-  const language = useLanguageStore((s) => s.language);
-  const setLanguage = useLanguageStore((s) => s.setLanguage);
+  const { pathname } = useLocation();
+  const [collapsed, setCollapsed] = useState(false);
+  const [picker, setPicker] = useState<'search' | 'sql' | null>(null);
+  const connections = useQuery({
+    queryKey: ['connections'], queryFn: fetchConnections, enabled: !!picker,
+  });
 
-  const menuItems = useMemo(() => [
-    {
-      key: '/connections',
-      icon: <LinkOutlined />,
-      label: t('nav.connections'),
-    },
-    {
-      key: '/llm-configs',
-      icon: <RobotOutlined />,
-      label: t('nav.aiConfig'),
-    },
-    {
-      key: '/nl-query',
-      icon: <SearchOutlined />,
-      label: t('nav.aiQuery'),
-    },
-    {
-      key: '/skills',
-      icon: <BulbOutlined />,
-      label: t('nav.skills'),
-    },
-  ], [t]);
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPicker('search');
+      }
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, []);
 
-  const handleMenuClick = (e: { key: string }) => {
-    if (e.key.startsWith('/')) {
-      navigate(e.key);
+  const work = [
+    { key: '/', icon: <AppstoreOutlined />, label: t('workspace.home') },
+    { key: '/connections', icon: <DatabaseOutlined />, label: t('nav.connections') },
+    { key: '/queries', icon: <CodeOutlined />, label: t('workspace.sql') },
+    { key: '/nl-query', icon: <RobotOutlined />, label: t('nav.aiQuery') },
+  ];
+  const management = [
+    { key: '/skills', icon: <BulbOutlined />, label: t('nav.skills') },
+    { key: '/llm-configs', icon: <SettingOutlined />, label: t('nav.aiConfig') },
+  ];
+  const pages = [...work, ...management];
+  const selected = /^\/(databases|charts)\//.test(pathname)
+    ? '/connections' : `/${pathname.split('/')[1]}`;
+  const open = (key: string) => {
+    if (key === '/queries') {
+      setPicker('sql');
+      return;
     }
+    setPicker(null);
+    navigate(key);
   };
-
-  const getSelectedKeys = () => {
-    const path = location.pathname;
-    if (path === '/connections') return ['/connections'];
-    if (path === '/llm-configs') return ['/llm-configs'];
-    if (path === '/nl-query') return ['/nl-query'];
-    if (path === '/skills') return ['/skills'];
-    if (path.startsWith('/databases/') || path.startsWith('/charts/')) return ['/connections'];
-    return [];
-  };
-
-  const handleToggleLanguage = () => {
-    const next = language === 'zh' ? 'en' : 'zh';
-    setLanguage(next);
-    i18next.changeLanguage(next);
-  };
+  const next = language === 'zh' ? 'en' : 'zh';
+  const sqlOnly = picker === 'sql';
+  const title = t(sqlOnly ? 'workspace.choose' : 'workspace.search');
 
   return (
-    <AntLayout style={{ height: '100vh', overflow: 'hidden' }}>
-      <Sider
-        collapsible
-        collapsed={collapsed}
-        onCollapse={setCollapsed}
-        breakpoint="lg"
-        theme="dark"
-        style={{ overflow: 'auto' }}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-          <div
-            style={{
-              height: 64,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#fff',
-              fontWeight: 'bold',
-              fontSize: collapsed ? 14 : 18,
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              flexShrink: 0,
-            }}
-          >
-            {collapsed ? t('app.brandShort') : t('app.brand')}
-          </div>
-          <Menu
-            theme="dark"
-            mode="inline"
-            selectedKeys={getSelectedKeys()}
-            items={menuItems}
-            onClick={handleMenuClick}
-            style={{ flex: 1, overflow: 'auto' }}
-          />
-          {/* Language Switcher */}
-          <div style={{
-            flexShrink: 0,
-            padding: '12px',
-            borderTop: '1px solid rgba(255,255,255,0.1)',
-          }}>
-            {collapsed ? (
-              <Button
-                type="text"
-                block
-                onClick={handleToggleLanguage}
-                style={{ color: 'rgba(255,255,255,0.65)' }}
-              >
-                {language === 'zh' ? 'EN' : '中'}
-              </Button>
-            ) : (
-              <Space style={{ width: '100%', justifyContent: 'center' }}>
-                <Button
-                  type={language === 'en' ? 'primary' : 'text'}
-                  size="small"
-                  onClick={handleToggleLanguage}
-                  style={language !== 'en' ? { color: 'rgba(255,255,255,0.65)' } : undefined}
-                  ghost={language === 'en'}
-                >
-                  EN
-                </Button>
-                <Button
-                  type={language === 'zh' ? 'primary' : 'text'}
-                  size="small"
-                  onClick={handleToggleLanguage}
-                  style={language !== 'zh' ? { color: 'rgba(255,255,255,0.65)' } : undefined}
-                  ghost={language === 'zh'}
-                >
-                  中文
-                </Button>
-              </Space>
-            )}
-          </div>
+    <Shell style={{ height: '100vh', overflow: 'hidden' }}>
+      <Shell.Sider width={208} collapsedWidth={64} collapsible collapsed={collapsed}
+        onCollapse={setCollapsed} breakpoint="lg" style={{ overflow: 'auto' }}>
+        <div className="rail">
+          <div className="brand"><DatabaseOutlined />{!collapsed && t('app.brand')}</div>
+          <Menu mode="inline" theme="dark" selectedKeys={[selected]}
+            onClick={({ key }) => open(key)}
+            items={collapsed ? pages : [
+              { type: 'group', label: t('workspace.work'), children: work },
+              { type: 'group', label: t('workspace.manage'), children: management },
+            ]} />
+          <Button type="text" className="language" icon={<GlobalOutlined />}
+            title={next === 'zh' ? '中文' : 'English'}
+            onClick={() => { setLanguage(next); i18n.changeLanguage(next); }}>
+            {!collapsed && (next === 'zh' ? '中文' : 'English')}
+          </Button>
         </div>
-      </Sider>
-      <AntLayout>
-        <Header
-          style={{
-            padding: '0 24px',
-            background: token.colorBgContainer,
-            fontSize: 16,
-            fontWeight: 500,
-            borderBottom: `1px solid ${token.colorBorderSecondary}`,
-          }}
-        >
-          {t('app.title')}
-        </Header>
-        <Content
-          style={{
-            margin: '12px',
-            padding: '12px',
-            background: token.colorBgContainer,
-            borderRadius: token.borderRadiusLG,
-            flex: 1,
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-          }}
-        >
-          <div style={{ flex: 1, overflow: 'hidden', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-            {children}
-          </div>
-        </Content>
-      </AntLayout>
-    </AntLayout>
+      </Shell.Sider>
+      <Shell>
+        <header className="workspace-bar">
+          <span>{t(management.some(item => item.key === selected) ? 'workspace.manage' : 'workspace.work')}
+            <b>{pages.find(item => item.key === selected)?.label}</b>
+          </span>
+          <Button type="text" icon={<SearchOutlined />} onClick={() => setPicker('search')}>
+            {t('workspace.search')} <kbd>Ctrl K</kbd>
+          </Button>
+        </header>
+        <Shell.Content key={pathname} className={selected === '/' || selected === '/connections' || selected === '/llm-configs'
+          ? 'workspace' : 'workspace surface'}>
+          {children}
+        </Shell.Content>
+      </Shell>
+      <Modal open={!!picker} destroyOnHidden title={title} onCancel={() => setPicker(null)} footer={null}>
+        {connections.isError && <Alert type="error" message={connections.error.message} />}
+        {sqlOnly && connections.data?.length === 0
+          ? <Button onClick={() => open('/connections')}>{t('connection.add')}</Button>
+          : picker && <Select key={picker} autoFocus defaultOpen showSearch optionFilterProp="label"
+              placeholder={title} style={{ width: '100%' }} loading={connections.isFetching}
+              onSelect={open}
+              options={[
+                ...(sqlOnly ? [] : pages.map(({ key, label }) => ({ value: key, label }))),
+                ...(connections.data ?? []).flatMap(({ name, database }) => [
+                  ...(!sqlOnly ? [{ value: `/databases/${name}`, label: `${name} · ${database} · ${t('connection.browse')}` }] : []),
+                  { value: `/queries/${name}`, label: `${name} · ${database} · SQL` },
+                ]),
+              ]} />}
+      </Modal>
+    </Shell>
   );
 }
