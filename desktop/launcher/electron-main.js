@@ -7,7 +7,7 @@
 //   - API base URL is handed to the renderer via preload
 //   - data/logs live in %APPDATA%\aidbquery
 
-const { app, BrowserWindow, Menu, dialog, session } = require('electron');
+const { app, BrowserWindow, Menu, dialog, session, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -117,6 +117,17 @@ function createWindow() {
 
   const { frontendDist } = runtimeMod.vendorDirs();
   const indexPath = path.join(frontendDist, 'index.html');
+
+  // window.open / target=_blank (GitHub sign-in page, links in answers) go to
+  // the system browser, where the user's GitHub and SSO sessions live.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch((err) => loggers.frontend('electron', `openExternal failed: ${err.message}`));
+    } else {
+      loggers.frontend('electron', `Blocked window.open to ${url}`);
+    }
+    return { action: 'deny' };
+  });
 
   // The SPA is loaded from file:// and routed with HashRouter. A plain
   // <a href="/..."> resolves to a drive-root file URL (file:///C:/...) and

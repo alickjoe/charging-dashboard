@@ -417,3 +417,83 @@ async fn device_code_browser_error_propagates() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+// ── GitHub Copilot token refresh (shares the serialised test DB) ─────
+
+async fn copilot_config(name: &str, access: &str, refresh: &str, expires_in: f64) -> i64 {
+    use crate::services::copilot::auth::now_epoch;
+    let mut data = Map::new();
+    for (k, v) in [
+        ("name", json!(name)), ("api_base", json!("")), ("api_key", json!(access)), ("model", json!("m")),
+        ("temperature", json!(0.1)), ("max_tokens", json!(4096)), ("is_default", json!(false)),
+        ("provider", json!("github_copilot")),
+    ] {
+        data.insert(k.into(), v);
+    }
+    for r in store::llm_configs::list_all().await.unwrap() {
+        if r.get("name") == Some(&json!(name)) {
+            store::llm_configs::delete(r["id"].as_i64().unwrap()).await.unwrap();
+        }
+    }
+    let id = store::llm_configs::create(data).await.unwrap()["id"].as_i64().unwrap();
+    store::llm_configs::set_copilot_tokens(id, access, Some(refresh), Some(now_epoch() + expires_in), Some("octo"))
+        .await
+        .unwrap();
+    id
+}
+
+async fn copilot_row(id: i64) -> Map<String, Value> {
+    store::llm_configs::decrypt_api_key(store::llm_configs::get_by_id(id).await.unwrap().unwrap())
+}
+
+#[tokio::test]
+async fn copilot_refresh_rotates_once_and_persists() {
+    use crate::services::copilot::auth::{TEST_TOKEN_URL, access_token, now_epoch};
+    let ctx = setup().await;
+    let base = TEST_AUTHORITY.lock().unwrap().clone().unwrap();
+    *TEST_TOKEN_URL.lock().unwrap() = Some(format!("{base}/gh/access_token"));
+    ctx.mock.on(
+        "/gh/access_token",
+        vec![(200, json!({"access_token": "gho_new", "expires_in": 28800, "refresh_token": "ghr_new"}))],
+    );
+    let id = copilot_config("copilot-refresh", "gho_old", "ghr_old", 120.0).await;
+    let row = copilot_row(id).await;
+
+    // Two concurrent callers: one refresh, both get the new token.
+    let (a, b) = tokio::join!(access_token(&row, 600), access_token(&row, 600));
+    assert_eq!((a.unwrap(), b.unwrap()), ("gho_new".to_string(), "gho_new".to_string()));
+    let calls = ctx.mock.calls_to("/gh/access_token");
+    assert_eq!(calls.len(), 1);
+    assert!(String::from_utf8_lossy(&calls[0].1).contains("refresh_token=ghr_old"));
+
+    let saved = copilot_row(id).await;
+    assert_eq!(saved["api_key"], json!("gho_new"));
+    assert_eq!(saved["github_refresh_token"], json!("ghr_new"));
+    assert!(saved["github_token_expires_at"].as_f64().unwrap() > now_epoch() + 28000.0);
+    // The stored refresh token is encrypted at rest.
+    let raw = store::llm_configs::get_by_id(id).await.unwrap().unwrap();
+    assert_ne!(raw["github_refresh_token"], json!("ghr_new"));
+
+    // Fresh tokens are used without another refresh.
+    assert_eq!(access_token(&saved, 600).await.unwrap(), "gho_new");
+    assert_eq!(ctx.mock.calls_to("/gh/access_token").len(), 1);
+    *TEST_TOKEN_URL.lock().unwrap() = None;
+}
+
+#[tokio::test]
+async fn copilot_rejected_refresh_signs_out() {
+    use crate::services::copilot::auth::{TEST_TOKEN_URL, access_token};
+    let ctx = setup().await;
+    let base = TEST_AUTHORITY.lock().unwrap().clone().unwrap();
+    *TEST_TOKEN_URL.lock().unwrap() = Some(format!("{base}/gh/access_token"));
+    ctx.mock.on("/gh/access_token", vec![(200, json!({"error": "bad_refresh_token"}))]);
+    let id = copilot_config("copilot-bad-refresh", "gho_old", "ghr_dead", -10.0).await;
+
+    let err = access_token(&copilot_row(id).await, 600).await.unwrap_err();
+    assert_eq!(err.code, "LOGIN_REQUIRED");
+    let saved = copilot_row(id).await;
+    assert_eq!(saved["api_key"], json!(""));
+    assert_eq!(saved["github_login"], json!(""));
+    assert_eq!(saved["github_refresh_token"], Value::Null);
+    *TEST_TOKEN_URL.lock().unwrap() = None;
+}

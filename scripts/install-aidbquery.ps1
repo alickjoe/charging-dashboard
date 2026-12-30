@@ -5,7 +5,10 @@
 
 .DESCRIPTION
   1. Ensures Node.js >= 18 is available (downloads a portable copy into
-     %LOCALAPPDATA%\Programs\aidbquery\node when missing or too old)
+     %LOCALAPPDATA%\Programs\aidbquery\node when missing or too old). When
+     the user's Node works for the app but is older than the GitHub Copilot
+     SDK needs (20.19 / 22.12+), the portable copy is used only by the
+     app's sidecars via the user variable AIDBQUERY_NODE; PATH is unchanged.
   2. Stops a running instance (Windows locks electron.exe / the backend exe, so an
      upgrade over a running app fails or leaves a half-upgraded tree)
   3. Installs the `aidbquery` npm package globally (user prefix, no admin)
@@ -63,12 +66,57 @@ function Ok($msg)      { Write-Host "[OK] $msg" -ForegroundColor Green }
 function Warn($msg)    { Write-Host "[!!] $msg" -ForegroundColor Yellow }
 function Die($msg)     { Write-Host "[XX] $msg" -ForegroundColor Red; exit 1 }
 
-function Get-NodeMajor {
+function Get-NodeVersion([string]$exe = 'node') {
   try {
-    $v = & node -v 2>$null
-    if ($v -match '^v(\d+)') { return [int]$Matches[1] }
+    $v = & $exe -v 2>$null
+    if ($v -match '^v(\d+)\.(\d+)\.(\d+)') { return [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
   } catch { }
-  return -1
+  return $null
+}
+
+# The GitHub Copilot provider's SDK needs Node ^20.19.0 || >=22.12.0.
+function Test-CopilotNode($v) {
+  if (-not $v) { return $false }
+  return ($v.Major -eq 20 -and $v.Minor -ge 19) -or ($v.Major -eq 22 -and $v.Minor -ge 12) -or ($v.Major -gt 22)
+}
+
+# Ensure the portable Node in $nodeDir exists and supports Copilot; returns
+# the path to node.exe, or $null when the download failed.
+function Install-PortableNode {
+  $exe = Join-Path $nodeDir 'node.exe'
+  if ((Test-Path $exe) -and (Test-CopilotNode (Get-NodeVersion $exe))) {
+    Ok "Portable Node already present: $nodeDir"
+    return $exe
+  }
+  $nodeName = "node-$NodeVersion-win-x64.zip"
+  # Mirrors must include the version directory segment:
+  #   https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip
+  # (dist root + bare filename 404s)
+  $mirrors = @(
+    "https://nodejs.org/dist/$NodeVersion/",
+    "https://npmmirror.com/mirrors/node/$NodeVersion/"
+  )
+  $zipFile = Join-Path $env:TEMP $nodeName
+  $downloaded = $false
+  foreach ($mirror in $mirrors) {
+    try {
+      Info "Downloading $nodeName from $mirror ..."
+      Invoke-WebRequest -Uri ($mirror + $nodeName) -OutFile $zipFile -UseBasicParsing -TimeoutSec 600
+      if ((Get-Item $zipFile).Length -gt 1MB) { $downloaded = $true; break }
+      Warn "Downloaded file is too small, trying next mirror."
+    } catch {
+      Warn "Download failed from $mirror ($($_.Exception.Message))"
+    }
+  }
+  if (-not $downloaded) { return $null }
+
+  Info 'Extracting portable Node.js ...'
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $nodeDir) | Out-Null
+  if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
+  Expand-Archive -Path $zipFile -DestinationPath $env:TEMP -Force
+  Move-Item (Join-Path $env:TEMP "node-$NodeVersion-win-x64") $nodeDir
+  Remove-Item $zipFile -Force -ErrorAction SilentlyContinue
+  return $exe
 }
 
 # Read the version field of an installed package directory, or $null.
@@ -108,47 +156,34 @@ function Test-RegistryVersion([string]$pkg, [string]$ver) {
 # ---------------------------------------------------------------------------
 Info 'Step 1/5: Checking Node.js ...'
 # ---------------------------------------------------------------------------
-$nodeMajor = Get-NodeMajor
+$nodeVer = Get-NodeVersion
 $needPortableNode = $true
-if ($nodeMajor -ge 18) {
-  Ok "Node.js $(node -v) found, using it."
+if ($nodeVer -and $nodeVer.Major -ge 18) {
+  Ok "Node.js v$nodeVer found, using it."
   $needPortableNode = $false
-} elseif ($nodeMajor -ge 0) {
-  Warn "Node.js $(node -v) is too old (need >= 18); a portable copy will be installed."
+  if (-not (Test-CopilotNode $nodeVer)) {
+    # Keep the user's Node on PATH; only aidbquery's sidecars use the private copy.
+    Warn "Node.js v$nodeVer is too old for the GitHub Copilot provider (needs 20.19 / 22.12+); a private portable copy will be used for it."
+    $sidecarNode = Install-PortableNode
+    if ($sidecarNode) {
+      $env:AIDBQUERY_NODE = $sidecarNode
+      [Environment]::SetEnvironmentVariable('AIDBQUERY_NODE', $sidecarNode, 'User')
+      Ok "AIDBQUERY_NODE set to $sidecarNode (user PATH unchanged)."
+    } else {
+      Warn 'Portable Node download failed; GitHub Copilot stays unavailable until Node.js is upgraded.'
+    }
+  }
+} elseif ($nodeVer) {
+  Warn "Node.js v$nodeVer is too old (need >= 18); a portable copy will be installed."
 }
 
 if ($needPortableNode) {
-  if (Test-Path (Join-Path $nodeDir 'node.exe')) {
-    Ok "Portable Node already present: $nodeDir"
-  } else {
-    $nodeName = "node-$NodeVersion-win-x64.zip"
-    # Mirrors must include the version directory segment:
-    #   https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip
-    # (dist root + bare filename 404s)
-    $mirrors = @(
-      "https://nodejs.org/dist/$NodeVersion/",
-      "https://npmmirror.com/mirrors/node/$NodeVersion/"
-    )
-    $zipFile = Join-Path $env:TEMP $nodeName
-    $downloaded = $false
-    foreach ($mirror in $mirrors) {
-      try {
-        Info "Downloading $nodeName from $mirror ..."
-        Invoke-WebRequest -Uri ($mirror + $nodeName) -OutFile $zipFile -UseBasicParsing -TimeoutSec 600
-        if ((Get-Item $zipFile).Length -gt 1MB) { $downloaded = $true; break }
-        Warn "Downloaded file is too small, trying next mirror."
-      } catch {
-        Warn "Download failed from $mirror ($($_.Exception.Message))"
-      }
+  if (-not (Install-PortableNode)) {
+    if (Test-Path (Join-Path $nodeDir 'node.exe')) {
+      Warn 'Portable Node update failed; keeping the existing copy (GitHub Copilot may be unavailable).'
+    } else {
+      Die "Failed to download portable Node.js. Please install Node.js 22 LTS manually from https://nodejs.org and re-run."
     }
-    if (-not $downloaded) { Die "Failed to download portable Node.js. Please install Node.js 18+ manually from https://nodejs.org and re-run." }
-
-    Info 'Extracting portable Node.js ...'
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $nodeDir) | Out-Null
-    if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
-    Expand-Archive -Path $zipFile -DestinationPath $env:TEMP -Force
-    Move-Item (Join-Path $env:TEMP "node-$NodeVersion-win-x64") $nodeDir
-    Remove-Item $zipFile -Force -ErrorAction SilentlyContinue
   }
 
   # Put portable node first on PATH for this session ...

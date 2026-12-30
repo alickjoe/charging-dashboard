@@ -242,6 +242,9 @@ pub async fn init_db() -> anyhow::Result<()> {
             "ALTER TABLE llm_configs ADD COLUMN aad_password TEXT",
             "ALTER TABLE llm_configs ADD COLUMN aad_totp_secret TEXT",
             "ALTER TABLE llm_configs ADD COLUMN genaihub_tier TEXT",
+            "ALTER TABLE llm_configs ADD COLUMN github_login TEXT",
+            "ALTER TABLE llm_configs ADD COLUMN github_refresh_token TEXT",
+            "ALTER TABLE llm_configs ADD COLUMN github_token_expires_at REAL",
         ] {
             let _ = c.execute(stmt, []);
         }
@@ -463,7 +466,7 @@ pub mod llm_configs {
             let v = if truthy(data.get(f)) { json!(crypto::encrypt(&s(&data, f))) } else { Value::Null };
             data.insert(f.into(), v);
         }
-        for f in ["provider", "genaihub_env", "auth_mode", "aad_username", "genaihub_tier"] {
+        for f in ["provider", "genaihub_env", "auth_mode", "aad_username", "genaihub_tier", "github_login"] {
             data.entry(f.to_string()).or_insert(Value::Null);
         }
         if !truthy(data.get("provider")) {
@@ -477,14 +480,15 @@ pub mod llm_configs {
                 "INSERT INTO llm_configs
                        (name, api_base, api_key, model, temperature, max_tokens, is_default,
                         provider, genaihub_env, auth_mode, aad_username, aad_password, aad_totp_secret,
-                        genaihub_tier)
+                        genaihub_tier, github_login)
                        VALUES (:name, :api_base, :api_key, :model, :temperature, :max_tokens, :is_default,
                         :provider, :genaihub_env, :auth_mode, :aad_username, :aad_password, :aad_totp_secret,
-                        :genaihub_tier)",
+                        :genaihub_tier, :github_login)",
                 &data,
                 &[
                     "name", "api_base", "api_key", "model", "temperature", "max_tokens", "is_default", "provider",
                     "genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret", "genaihub_tier",
+                    "github_login",
                 ],
             );
             exec(c, &sql, &params)?;
@@ -534,13 +538,14 @@ pub mod llm_configs {
                        provider=:provider, genaihub_env=:genaihub_env, auth_mode=:auth_mode,
                        aad_username=:aad_username, aad_password=:aad_password,
                        aad_totp_secret=:aad_totp_secret, genaihub_tier=:genaihub_tier,
+                       github_login=:github_login,
                        updated_at=datetime('now')
                        WHERE id=:id",
                 &merged,
                 &[
                     "name", "api_base", "api_key", "model", "temperature", "max_tokens", "is_default", "provider",
                     "genaihub_env", "auth_mode", "aad_username", "aad_password", "aad_totp_secret", "genaihub_tier",
-                    "id",
+                    "github_login", "id",
                 ],
             );
             exec(c, &sql, &params)?;
@@ -553,12 +558,48 @@ pub mod llm_configs {
         run(move |c| Ok(exec(c, "DELETE FROM llm_configs WHERE id = ?", &[p(id)])? > 0)).await
     }
 
+    /// Store a GitHub Copilot token set (access and refresh tokens encrypted);
+    /// an empty `access` clears it. `login: None` keeps the stored login.
+    pub async fn set_copilot_tokens(
+        id: i64,
+        access: &str,
+        refresh: Option<&str>,
+        expires_at: Option<f64>,
+        login: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let access = crypto::encrypt(access);
+        let refresh = refresh.filter(|r| !r.is_empty()).map(crypto::encrypt);
+        let login = login.map(str::to_string);
+        run(move |c| {
+            c.execute(
+                "UPDATE llm_configs SET api_key = ?1, github_refresh_token = ?2, github_token_expires_at = ?3,
+                        github_login = COALESCE(?4, github_login), updated_at = datetime('now')
+                 WHERE id = ?5",
+                rusqlite::params![access, refresh, expires_at, login, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Drop a stale Copilot refresh token after the config switched provider.
+    pub async fn clear_copilot_refresh(id: i64) -> anyhow::Result<()> {
+        run(move |c| {
+            c.execute(
+                "UPDATE llm_configs SET github_refresh_token = NULL, github_token_expires_at = NULL WHERE id = ?1",
+                rusqlite::params![id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub fn decrypt_api_key(mut row: Row) -> Row {
         if let Some(Value::String(k)) = row.get("api_key") {
             let d = crypto::decrypt(k);
             row.insert("api_key".into(), json!(d));
         }
-        for f in SECRET_FIELDS {
+        for f in SECRET_FIELDS.into_iter().chain(["github_refresh_token"]) {
             if truthy(row.get(f)) {
                 if let Some(Value::String(v)) = row.get(f) {
                     let d = crypto::decrypt(v);

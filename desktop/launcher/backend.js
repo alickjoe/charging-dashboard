@@ -48,6 +48,23 @@ function nodeEnvForSidecar() {
   return { AIDBQUERY_NODE: process.execPath, ELECTRON_RUN_AS_NODE: '1' };
 }
 
+// Version (without "v") of the Node executable the sidecars run on, or ''.
+function nodeVersion(nodeExe) {
+  if (nodeExe === process.execPath && !process.versions.electron) return process.versions.node;
+  try {
+    const { spawnSync } = require('child_process');
+    const res = spawnSync(nodeExe, ['-p', 'process.versions.node'], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      encoding: 'utf8',
+      timeout: 10000,
+      windowsHide: true,
+    });
+    return res.status === 0 ? String(res.stdout).trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function backendEnv(dataDir) {
   return {
     ...process.env,
@@ -162,6 +179,7 @@ module.exports = {
   isPortFree,
   pickPort,
   nodeEnvForSidecar,
+  nodeVersion,
   backendEnv,
   startBackend,
   pipeBackendLogs,

@@ -107,7 +107,7 @@ charging-dashboard/
 
 ## AI 大模型接入
 
-「AI 配置」页支持两种提供商：
+「AI 配置」页支持三种提供商：
 
 - **OpenAI 兼容**：填写 API Base URL + API Key（任意 `/chat/completions` 兼容服务）。
 - **Volvo GenAI Hub**：选择环境（QA / PROD），用 Entra ID 账号登录，从模型目录选择 `gaih-*` 部署：
@@ -116,6 +116,8 @@ charging-dashboard/
   - 本期仅支持 OpenAI 兼容模型（GPT / DeepSeek / Kimi / on-prem），不支持 Claude；`gaih-gpt-6*` 不支持工具调用，不能用于 AI 查询。
   - 不在 CEP 内网时，可用环境变量改走 External 网关，见 `.env.example`。
   - 设计与实测结论：[docs/specs/genaihub-integration.md](docs/specs/genaihub-integration.md)
+- **GitHub Copilot**（npm 桌面版）：点「使用 GitHub 登录」，复制验证码并在浏览器完成 GitHub 授权，然后从该账号可用的模型中选择；使用个人或企业的 Copilot 订阅，令牌加密保存在本机。需要 Node.js 20.19 / 22.12 及以上（安装脚本会自动准备）。
+  - 设计说明：[docs/specs/github-copilot-provider.zh.md](docs/specs/github-copilot-provider.zh.md)
 
 ## API 端点
 

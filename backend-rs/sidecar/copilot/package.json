@@ -1,0 +1,14 @@
+{
+  "name": "aidbquery-copilot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "GitHub Copilot SDK bridge sidecar for the aidbquery Rust backend",
+  "type": "module",
+  "main": "bridge.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@microsoft/copilot-sdk": "2.0.16"
+  }
+}

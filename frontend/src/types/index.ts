@@ -129,7 +129,7 @@ export interface ChartDataResponse {
   }[];
 }
 
-export type LLMProvider = 'openai_compatible' | 'genaihub';
+export type LLMProvider = 'openai_compatible' | 'genaihub' | 'github_copilot';
 export type GenaihubEnvKey = 'qa' | 'prd';
 export type GenaihubAuthMode = 'ropc' | 'device_browser';
 
@@ -150,6 +150,8 @@ export interface LLMConfig {
   aad_username: string | null;
   has_totp_secret: boolean;
   genaihub_tier: GenaihubTier | null;
+  /** GitHub account of a signed-in GitHub Copilot config; null when signed out. */
+  github_login: string | null;
 }
 
 /** GenAI Hub quota tier used for client-side pacing; OFF = retry on 429 only. */
@@ -171,6 +173,43 @@ export interface LLMConfigFormData {
   aad_totp_secret?: string;
   clear_totp_secret?: boolean;
   genaihub_tier?: GenaihubTier;
+  /** Finished GitHub device-flow login whose token is saved with the config. */
+  copilot_login_id?: string;
+}
+
+export interface CopilotModel {
+  id: string;
+  name: string;
+  vendor: string | null;
+  category: string | null;
+  /** Premium-request multiplier relative to the base rate. */
+  multiplier: number | null;
+  /** e.g. "enabled" / "disabled" / "unconfigured"; null when no policy applies. */
+  policy_state: string | null;
+  supports_tools: boolean;
+  supports_vision: boolean;
+  max_context_tokens: number | null;
+  max_output_tokens: number | null;
+  reasoning_efforts: string[];
+}
+
+export interface CopilotLoginStart {
+  login_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface CopilotLoginStatus {
+  status: 'pending' | 'loading_models' | 'ready' | 'failed';
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  login: string;
+  models: CopilotModel[];
+  models_error: string | null;
+  error: { code: string; message: string } | null;
 }
 
 export interface GenaihubEnvironment {

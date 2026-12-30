@@ -14,6 +14,8 @@ use crate::app::SharedState;
 use crate::error::{ApiError, ApiResult, created, no_content, ok};
 use crate::json::{float, round2};
 use crate::services::ai_query_settings;
+use crate::services::copilot::auth::{SHORT_CALL_SECS, TokenPair};
+use crate::services::copilot::{self, CopilotError};
 use crate::services::genaihub::catalog;
 use crate::services::genaihub::environments::{get_env, list_envs};
 use crate::services::genaihub::rate_limiter;
@@ -25,7 +27,7 @@ use crate::util::pystr::{py_head, py_strip};
 use crate::util::pyval::{py_str, py_truthy};
 use crate::validate::{self, Body, Bound, make_err, parse_body, unprocessable};
 
-const PROVIDERS: [&str; 2] = ["openai_compatible", "genaihub"];
+const PROVIDERS: [&str; 3] = ["openai_compatible", "genaihub", copilot::PROVIDER];
 const ENVS: [&str; 2] = ["qa", "prd"];
 const AUTH_MODES: [&str; 2] = ["ropc", "device_browser"];
 
@@ -39,6 +41,11 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/v1/llm-configs/{config_id}/genaihub/status", get(genaihub_status))
         .route("/api/v1/llm-configs/{config_id}/genaihub/models", get(genaihub_models))
         .route("/api/v1/llm-configs/{config_id}/genaihub/logout", post(genaihub_logout))
+        .route("/api/v1/github-copilot/info", get(copilot_info))
+        .route("/api/v1/github-copilot/login", post(copilot_login))
+        .route("/api/v1/github-copilot/login/{login_id}", get(copilot_login_status).delete(copilot_login_cancel))
+        .route("/api/v1/llm-configs/{config_id}/github-copilot/models", get(copilot_models))
+        .route("/api/v1/llm-configs/{config_id}/github-copilot/logout", post(copilot_logout))
         .route("/api/v1/llm-configs/{config_id}/test", post(test_llm_config))
 }
 
@@ -116,8 +123,13 @@ fn as_float(v: &Value) -> Value {
 }
 
 fn row_to_response(row: &Row) -> Value {
-    let genaihub = provider_of(row) == "genaihub";
-    let masked = if genaihub { String::new() } else { llm_configs::mask_api_key(&store::s(row, "api_key")) };
+    let provider = provider_of(row);
+    let genaihub = provider == "genaihub";
+    let masked = if genaihub || provider == copilot::PROVIDER {
+        String::new()
+    } else {
+        llm_configs::mask_api_key(&store::s(row, "api_key"))
+    };
     let mut m = Map::new();
     m.insert("id".into(), get_opt(row, "id"));
     m.insert("name".into(), get_opt(row, "name"));
@@ -135,6 +147,8 @@ fn row_to_response(row: &Row) -> Value {
     m.insert("aad_username".into(), get_opt(row, "aad_username"));
     m.insert("has_totp_secret".into(), json!(store::truthy(row.get("aad_totp_secret"))));
     m.insert("genaihub_tier".into(), if genaihub { json!(rate_limiter::tier_name(row)) } else { Value::Null });
+    let github_login = or_empty(row, "github_login");
+    m.insert("github_login".into(), if github_login.is_empty() { Value::Null } else { json!(github_login) });
     Value::Object(m)
 }
 
@@ -237,7 +251,20 @@ fn opt_json(v: Option<String>) -> Value {
     v.map(Value::String).unwrap_or(Value::Null)
 }
 
-async fn create_llm_config(body: Bytes) -> ApiResult<Response> {
+/// `(tokens, github login)` from a finished device-flow login.
+fn copilot_login_token(state: &SharedState, login_id: Option<&str>) -> ApiResult<(TokenPair, String)> {
+    let id = login_id.unwrap_or("").trim();
+    if id.is_empty() {
+        return Err(ApiError::msg(400, "请先登录 GitHub Copilot"));
+    }
+    state
+        .copilot
+        .logins
+        .token(id)
+        .ok_or_else(|| ApiError::msg(400, "GitHub 登录已过期或未完成，请重新登录"))
+}
+
+async fn create_llm_config(State(state): State<SharedState>, body: Bytes) -> ApiResult<Response> {
     let mut b = parse_body(&body)?;
     let name = b.req_str("name", None, None);
     let api_base = b.str_or("api_base", "");
@@ -253,10 +280,17 @@ async fn create_llm_config(body: Bytes) -> ApiResult<Response> {
     let aad_password = b.opt_str("aad_password");
     let aad_totp_secret = b.opt_str("aad_totp_secret");
     let genaihub_tier = b.opt_literal("genaihub_tier", &rate_limiter::TIER_VALUES);
+    let copilot_login_id = b.opt_str("copilot_login_id");
     if !b.ok() {
         return Err(unprocessable(std::mem::take(&mut b.errors)));
     }
-    if provider == "genaihub" {
+    let mut copilot_account: Option<(TokenPair, String)> = None;
+    if provider == copilot::PROVIDER {
+        if py_strip(&model).is_empty() {
+            return Err(ApiError::msg(400, "请选择 GitHub Copilot 模型"));
+        }
+        copilot_account = Some(copilot_login_token(&state, copilot_login_id.as_deref())?);
+    } else if provider == "genaihub" {
         let mut missing = Vec::new();
         let fields = [
             ("genaihub_env", &genaihub_env),
@@ -308,7 +342,21 @@ async fn create_llm_config(body: Bytes) -> ApiResult<Response> {
             data.insert(f.into(), Value::Null);
         }
     }
+    if let Some((tokens, login)) = &copilot_account {
+        data.insert("api_base".into(), json!(""));
+        data.insert("api_key".into(), json!(tokens.access));
+        data.insert("model".into(), json!(py_strip(&model)));
+        data.insert("github_login".into(), json!(login));
+    }
     let row = llm_configs::create(data).await?;
+    if let Some((tokens, login)) = &copilot_account {
+        let id = row.get("id").and_then(Value::as_i64).unwrap_or_default();
+        llm_configs::set_copilot_tokens(id, &tokens.access, tokens.refresh.as_deref(), tokens.expires_at, Some(login))
+            .await?;
+    }
+    if let Some(id) = copilot_login_id.as_deref().filter(|_| provider == copilot::PROVIDER) {
+        state.copilot.logins.cancel(id.trim());
+    }
     created(row_to_response(&row))
 }
 
@@ -340,12 +388,13 @@ async fn update_llm_config(
     put("aad_password", b.opt_str("aad_password").map(Value::String));
     put("aad_totp_secret", b.opt_str("aad_totp_secret").map(Value::String));
     put("genaihub_tier", b.opt_literal("genaihub_tier", &rate_limiter::TIER_VALUES).map(Value::String));
+    let copilot_login_id = b.opt_str("copilot_login_id");
     let clear_totp = b.bool_or("clear_totp_secret", false);
     if clear_totp {
         put("clear_totp_secret", Some(Value::Bool(true)));
     }
     b.finish()?;
-    if data.is_empty() {
+    if data.is_empty() && copilot_login_id.is_none() {
         return Err(ApiError::msg(400, "未提供任何更新字段"));
     }
 
@@ -357,7 +406,23 @@ async fn update_llm_config(
         merged.insert(k.clone(), v.clone());
     }
     let existing_genaihub = existing.get("provider") == Some(&json!("genaihub"));
-    if merged.get("provider") == Some(&json!("genaihub")) {
+    let existing_copilot = copilot::is_copilot(&existing);
+    let mut new_tokens: Option<TokenPair> = None;
+    if copilot::is_copilot(&merged) {
+        if copilot_login_id.is_some() || !existing_copilot {
+            let (tokens, login) = copilot_login_token(&state, copilot_login_id.as_deref())?;
+            data.insert("api_key".into(), json!(tokens.access));
+            data.insert("github_login".into(), json!(login));
+            new_tokens = Some(tokens);
+        }
+        if !store::truthy(merged.get("model")) {
+            return Err(ApiError::msg(400, "请选择 GitHub Copilot 模型"));
+        }
+        data.insert("api_base".into(), json!(""));
+        for f in ["genaihub_env", "auth_mode", "aad_username", "genaihub_tier"] {
+            data.insert(f.into(), json!(""));
+        }
+    } else if merged.get("provider") == Some(&json!("genaihub")) {
         let mut missing: Vec<&str> = ["genaihub_env", "auth_mode", "aad_username"]
             .into_iter()
             .filter(|f| !store::truthy(merged.get(*f)))
@@ -382,13 +447,27 @@ async fn update_llm_config(
             let u = py_strip(u).to_string();
             data.insert("aad_username".into(), json!(u));
         }
-    } else if existing_genaihub && (!store::truthy(merged.get("api_base")) || !store::truthy(data.get("api_key"))) {
+    } else if (existing_genaihub || existing_copilot)
+        && (!store::truthy(merged.get("api_base")) || !store::truthy(data.get("api_key")))
+    {
         return Err(ApiError::msg(400, "切换为 OpenAI 兼容需要填写 api_base 和 api_key"));
+    }
+    if existing_copilot && !copilot::is_copilot(&merged) {
+        data.insert("github_login".into(), json!(""));
     }
 
     let Some(row) = llm_configs::update(config_id, data).await? else {
         return Err(config_not_found(config_id));
     };
+    if let Some(tokens) = &new_tokens {
+        llm_configs::set_copilot_tokens(config_id, &tokens.access, tokens.refresh.as_deref(), tokens.expires_at, None)
+            .await?;
+    } else if existing_copilot && !copilot::is_copilot(&row) {
+        llm_configs::clear_copilot_refresh(config_id).await?;
+    }
+    if let Some(id) = copilot_login_id.as_deref().filter(|_| copilot::is_copilot(&row)) {
+        state.copilot.logins.cancel(id.trim());
+    }
     if existing_genaihub
         && (row.get("provider") != Some(&json!("genaihub"))
             || get_opt(&row, "genaihub_env") != get_opt(&existing, "genaihub_env")
@@ -499,6 +578,67 @@ async fn genaihub_logout(State(state): State<SharedState>, Path(raw): Path<Strin
         .tokens
         .logout(&key_str(&row, "genaihub_env"), &or_empty(&row, "aad_username"))
         .await?;
+    no_content()
+}
+
+// ─── GitHub Copilot (device flow + Copilot SDK sidecar) ────────────
+
+fn copilot_http_error(e: &CopilotError) -> ApiError {
+    let status = if e.code == "NETWORK" || e.code == "TIMEOUT" { 502 } else { 400 };
+    ApiError::new(status, e.to_json())
+}
+
+async fn copilot_row(config_id: i64) -> ApiResult<Row> {
+    let Some(row) = llm_configs::get_by_id(config_id).await? else {
+        return Err(config_not_found(config_id));
+    };
+    if !copilot::is_copilot(&row) {
+        return Err(ApiError::msg(400, "该配置不是 GitHub Copilot 提供商"));
+    }
+    Ok(llm_configs::decrypt_api_key(row))
+}
+
+async fn copilot_info() -> ApiResult<Response> {
+    ok(json!({"available": copilot::sidecar::script_path().is_file()}))
+}
+
+async fn copilot_login(State(state): State<SharedState>) -> ApiResult<Response> {
+    match copilot::device::start(state).await {
+        Ok(v) => ok(v),
+        Err(e) => Err(copilot_http_error(&e)),
+    }
+}
+
+async fn copilot_login_status(State(state): State<SharedState>, Path(login_id): Path<String>) -> ApiResult<Response> {
+    match state.copilot.logins.status(&login_id) {
+        Some(v) => ok(v),
+        None => Err(ApiError::msg(404, "登录会话不存在或已过期，请重新登录")),
+    }
+}
+
+async fn copilot_login_cancel(State(state): State<SharedState>, Path(login_id): Path<String>) -> ApiResult<Response> {
+    state.copilot.logins.cancel(&login_id);
+    no_content()
+}
+
+async fn copilot_models(Path(raw): Path<String>) -> ApiResult<Response> {
+    let config_id = path_int("config_id", &raw)?;
+    let row = copilot_row(config_id).await?;
+    let result = async {
+        let token = copilot::auth::access_token(&row, SHORT_CALL_SECS).await?;
+        copilot::sidecar::list_models(&token).await
+    }
+    .await;
+    match result {
+        Ok((_, models)) => ok(Value::Array(models)),
+        Err(e) => Err(copilot_http_error(&e)),
+    }
+}
+
+async fn copilot_logout(Path(raw): Path<String>) -> ApiResult<Response> {
+    let config_id = path_int("config_id", &raw)?;
+    copilot_row(config_id).await?;
+    llm_configs::set_copilot_tokens(config_id, "", None, None, Some("")).await?;
     no_content()
 }
 
