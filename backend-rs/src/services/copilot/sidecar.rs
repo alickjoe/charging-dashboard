@@ -12,7 +12,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use super::{CopilotError, home_dir};
 use crate::services::genaihub::browser_sidecar::{kill_tree, node_executable};
 
-/// `AIDBQUERY_COPILOT_SIDECAR`, else `<exe dir>/sidecar/copilot/bridge.mjs`.
+/// `AIDBQUERY_COPILOT_SIDECAR` (the desktop launcher points it at
+/// `aidbquery/vendor/copilot/bridge.mjs`), else `<exe dir>/sidecar/copilot/bridge.mjs`.
 pub fn script_path() -> PathBuf {
     if let Some(p) = std::env::var("AIDBQUERY_COPILOT_SIDECAR").ok().filter(|v| !v.trim().is_empty()) {
         return PathBuf::from(p);

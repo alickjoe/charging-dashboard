@@ -20,7 +20,6 @@
   Package layout (inside the tarball):
     runtime/backend/aidbquery-backend.exe
     runtime/backend/sidecar/aad-browser/{package.json,login.mjs,totp.mjs,node_modules/}
-    runtime/backend/sidecar/copilot/{package.json,bridge.mjs,node_modules/}
     runtime/electron/electron.exe ...
 
   Output: desktop/runtime-build/package/aidbquery-runtime-win32-x64-<version>.tgz
@@ -37,9 +36,7 @@ param(
   # Pre-built backend binary to package. Implies -SkipCargoBuild.
   [string]$BackendExe = "",
   # Sidecar source directory (package.json + package-lock.json + *.mjs).
-  [string]$SidecarSrc = "",
-  # GitHub Copilot sidecar source directory (package.json + package-lock.json + bridge.mjs).
-  [string]$CopilotSidecarSrc = ""
+  [string]$SidecarSrc = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,7 +55,6 @@ if ($BackendExe) {
   $BackendExe = Join-Path $repoRoot 'backend-rs\target\release\aidbquery-backend.exe'
 }
 if (-not $SidecarSrc) { $SidecarSrc = Join-Path $repoRoot 'backend-rs\sidecar\aad-browser' }
-if (-not $CopilotSidecarSrc) { $CopilotSidecarSrc = Join-Path $repoRoot 'backend-rs\sidecar\copilot' }
 
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Assert-Sha256($file, $expected) {
@@ -132,32 +128,6 @@ if (-not (Test-Path (Join-Path $sidecarDir 'node_modules\playwright-core\package
 Write-Host "  sidecar OK"
 
 # ---------------------------------------------------------------------------
-Write-Step "2b/4 GitHub Copilot sidecar (bridge.mjs + @microsoft/copilot-sdk)"
-# ---------------------------------------------------------------------------
-# npm installs only the win32-x64 runtime of the SDK's per-platform optional
-# dependencies. Install scripts are skipped: koffi ships its prebuilt binaries.
-$copilotDir = Join-Path $backendDir 'sidecar\copilot'
-New-Item -ItemType Directory -Force -Path $copilotDir | Out-Null
-foreach ($f in 'package.json', 'package-lock.json', 'bridge.mjs') {
-  $src = Join-Path $CopilotSidecarSrc $f
-  if (-not (Test-Path $src -PathType Leaf)) { throw "copilot sidecar source file missing: $src" }
-  Copy-Item $src (Join-Path $copilotDir $f)
-}
-Push-Location $copilotDir
-try {
-  npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-  if ($LASTEXITCODE -ne 0) { throw "copilot sidecar npm ci failed" }
-} finally {
-  Pop-Location
-}
-Remove-Item -Force (Join-Path $copilotDir 'package-lock.json')
-foreach ($must in 'node_modules\@microsoft\copilot-sdk\package.json', 'node_modules\@microsoft\copilot-sdk-win32-x64\prebuilds\win32-x64\runtime.node') {
-  if (-not (Test-Path (Join-Path $copilotDir $must))) { throw "copilot sidecar sanity check failed: $must missing" }
-}
-$copilotMb = [math]::Round(((Get-ChildItem $copilotDir -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB, 1)
-Write-Host "  copilot sidecar OK ($copilotMb MB)"
-
-# ---------------------------------------------------------------------------
 Write-Step "3/4 Download + verify + extract Electron"
 # ---------------------------------------------------------------------------
 $electronUrl = "https://github.com/electron/electron/releases/download/v$ElectronVersion/electron-v$ElectronVersion-win32-x64.zip"
@@ -216,10 +186,6 @@ foreach ($must in @(
     'package/runtime/backend/sidecar/aad-browser/login.mjs',
     'package/runtime/backend/sidecar/aad-browser/totp.mjs',
     'package/runtime/backend/sidecar/aad-browser/node_modules/playwright-core/package.json',
-    'package/runtime/backend/sidecar/copilot/package.json',
-    'package/runtime/backend/sidecar/copilot/bridge.mjs',
-    'package/runtime/backend/sidecar/copilot/node_modules/@microsoft/copilot-sdk/package.json',
-    'package/runtime/backend/sidecar/copilot/node_modules/@microsoft/copilot-sdk-win32-x64/prebuilds/win32-x64/runtime.node',
     'package/runtime/electron/electron.exe'
   )) {
   if ($entries -notcontains $must) { throw "tarball sanity check failed: $must missing" }

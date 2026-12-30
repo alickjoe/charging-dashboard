@@ -77,25 +77,50 @@ function missingSidecarFiles(sidecarDir) {
     .filter((p) => !fs.existsSync(p));
 }
 
-// GitHub Copilot sidecar (bridge.mjs + @microsoft/copilot-sdk), next to the
-// browser sign-in sidecar; AIDBQUERY_COPILOT_SIDECAR (path to bridge.mjs) wins.
-const COPILOT_FILES = [
-  'bridge.mjs',
-  path.join('node_modules', '@microsoft', 'copilot-sdk', 'package.json'),
-  path.join('node_modules', '@microsoft', 'copilot-sdk-win32-x64', 'prebuilds', 'win32-x64', 'runtime.node'),
-];
-
-function copilotDirFor(backendExe) {
-  if (process.env.AIDBQUERY_COPILOT_SIDECAR) {
-    return path.dirname(path.resolve(process.env.AIDBQUERY_COPILOT_SIDECAR));
-  }
-  return path.join(path.dirname(backendExe), 'sidecar', 'copilot');
+// GitHub Copilot sidecar: bridge.mjs ships in this package's vendor/copilot;
+// the SDK is this package's optional dependency @microsoft/copilot-sdk.
+// AIDBQUERY_COPILOT_SIDECAR (path to bridge.mjs) wins.
+function copilotBridgePath() {
+  if (process.env.AIDBQUERY_COPILOT_SIDECAR) return path.resolve(process.env.AIDBQUERY_COPILOT_SIDECAR);
+  return path.join(__dirname, '..', 'vendor', 'copilot', 'bridge.mjs');
 }
 
+function copilotDirFor() {
+  return path.dirname(copilotBridgePath());
+}
+
+// Directory of package `name` as Node would find it from `fromDir` (walking up
+// node_modules). Not require.resolve: the SDK's `exports` hide package.json.
+function findPackageDir(fromDir, name) {
+  let dir = path.resolve(fromDir);
+  for (;;) {
+    const candidate = path.join(dir, 'node_modules', ...name.split('/'));
+    if (fs.existsSync(path.join(candidate, 'package.json'))) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+// Missing pieces of the Copilot sidecar, resolved the way Node will at runtime.
 function missingCopilotFiles(copilotDir) {
-  return COPILOT_FILES
-    .map((rel) => path.join(copilotDir, rel))
-    .filter((p) => !fs.existsSync(p));
+  const missing = [];
+  const bridge = path.join(copilotDir, 'bridge.mjs');
+  if (!fs.existsSync(bridge)) missing.push(bridge);
+  const sdkDir = findPackageDir(copilotDir, '@microsoft/copilot-sdk');
+  if (!sdkDir) {
+    missing.push('@microsoft/copilot-sdk');
+    return missing;
+  }
+  const platformPkg = `@microsoft/copilot-sdk-${process.platform}-${process.arch}`;
+  const platformDir = findPackageDir(sdkDir, platformPkg);
+  if (!platformDir) {
+    missing.push(platformPkg);
+    return missing;
+  }
+  const native = path.join(platformDir, 'prebuilds', `${process.platform}-${process.arch}`, 'runtime.node');
+  if (!fs.existsSync(native)) missing.push(native);
+  return missing;
 }
 
 // The Copilot SDK requires Node ^20.19.0 || >=22.12.0.
@@ -130,7 +155,7 @@ function resolveRuntime() {
     );
   }
 
-  return { runtimeDir, backendExe, electronExe, sidecarDir: sidecarDirFor(backendExe), copilotDir: copilotDirFor(backendExe) };
+  return { runtimeDir, backendExe, electronExe, sidecarDir: sidecarDirFor(backendExe), copilotDir: copilotDirFor() };
 }
 
 module.exports = {
@@ -141,6 +166,7 @@ module.exports = {
   devElectronPath,
   sidecarDirFor,
   missingSidecarFiles,
+  copilotBridgePath,
   copilotDirFor,
   missingCopilotFiles,
   nodeSupportsCopilot,

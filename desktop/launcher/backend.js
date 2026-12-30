@@ -11,6 +11,7 @@ const net = require('net');
 const path = require('path');
 
 const { HEALTH_RETRIES, HEALTH_DELAY_MS, PORT_SCAN_MIN, PORT_SCAN_MAX, DEFAULT_PORT } = require('./env');
+const { copilotBridgePath } = require('./runtime');
 
 function isPortFree(port, host = '127.0.0.1') {
   return new Promise((resolve) => {
@@ -73,6 +74,7 @@ function backendEnv(dataDir) {
     // rewrites the request Origin header to http://localhost:5173.
     CORS_ORIGINS: 'http://localhost:5173,http://127.0.0.1:5173',
     RUST_LOG: process.env.RUST_LOG || 'info',
+    AIDBQUERY_COPILOT_SIDECAR: copilotBridgePath(),
     ...nodeEnvForSidecar(),
   };
 }

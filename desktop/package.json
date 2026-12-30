@@ -28,6 +28,7 @@
     "node": ">=18"
   },
   "optionalDependencies": {
+    "@microsoft/copilot-sdk": "2.0.16",
     "aidbquery-runtime-win32-x64": "0.1.0"
   },
   "devDependencies": {

@@ -65,7 +65,7 @@ Each model reports `id`, `name`, `vendor`, `multiplier`, `policy_state`, `suppor
 
 ## 7. Packaging and runtime environment
 
-- `scripts/build-runtime.ps1` bundles the sidecar (`npm ci --omit=dev --ignore-scripts`, win32-x64 runtime only) into `aidbquery-runtime-win32-x64` and checks `copilot-sdk`, `runtime.node` and friends; the runtime package grows by about 250 MB unpacked (about 95 MB compressed).
+- Distribution: `@microsoft/copilot-sdk@2.0.16` is an **optionalDependency** of the main `aidbquery` package, installed by npm from the official registry (with its win32-x64 runtime, about 245 MB unpacked). `desktop/scripts/pack.js` copies `bridge.mjs` into the main package's `vendor/copilot/`, and the launcher passes its path to the backend via `AIDBQUERY_COPILOT_SIDECAR`; Node resolves the SDK from `vendor/copilot` up to the main package's `node_modules`. It is not bundled into `aidbquery-runtime-win32-x64`: npm limits package size, and the first 0.4.0 publish of a 228 MB runtime package was rejected (413), so the runtime package stays as before. If the SDK fails to install the app still works, only Copilot is unavailable (the bridge returns `SIDECAR_MISSING`), and the installer warns.
 - The SDK needs Node.js `^20.19.0 || >=22.12.0`. Installer: below Node 18 it installs the portable Node and prepends it to PATH as before; with Node ≥ 18 that is too old for Copilot it downloads a private portable Node and sets the user variable `AIDBQUERY_NODE`, **leaving PATH unchanged**.
 - `adq doctor` reports GitHub Copilot availability (missing files or old Node are informational, not failures).
 - In Electron, `window.open` / new-window links open in the system browser so the user's GitHub and enterprise SSO sessions are reused.
@@ -84,4 +84,4 @@ Each model reports `id`, `name`, `vendor`, `multiplier`, `policy_state`, `suppor
 4. AI query: tool calls produce SQL and result events and an answer; follow-ups use the previous turn; stopping a query terminates the sidecar.
 5. After sign-out, queries ask the user to sign in again; switching a config between OpenAI / GenAI Hub and Copilot clears the other provider's fields, the refresh token and the login cache.
 6. Token refresh: tokens close to expiry are refreshed and the new pair is persisted (refresh token encrypted); concurrent requests refresh once; a rejected refresh token signs the config out; non-expiring tokens never trigger a refresh.
-7. The runtime package contains the sidecar files; `adq doctor` reports Copilot availability; on Node 18–20.18 the installer leaves PATH unchanged and points `AIDBQUERY_NODE` at the private Node.
+7. The main tarball contains `vendor/copilot/bridge.mjs` and declares the SDK optional dependency; after a global install the SDK resolves from the bridge; `adq doctor` reports Copilot availability; on Node 18–20.18 the installer leaves PATH unchanged and points `AIDBQUERY_NODE` at the private Node.
