@@ -54,7 +54,7 @@ fn browser_error(detail: &str) -> GenaihubAuthError {
     )
 }
 
-async fn kill_tree(child: &mut Child) {
+pub(crate) async fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
         let _ = Command::new("taskkill")

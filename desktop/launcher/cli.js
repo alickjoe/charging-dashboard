@@ -159,6 +159,16 @@ async function doctor() {
     } else {
       console.log(`${INFO} GenAI Hub 浏览器自动登录不可用（${hasPlaywright ? '' : '缺 sidecar '}${hasEdge ? '' : '未找到 Edge'}），仍可使用 ROPC 登录`);
     }
+    // Optional: GitHub Copilot provider (Copilot SDK sidecar + Node 20.19+/22.12+).
+    const missingCopilot = runtimeMod.missingCopilotFiles(rt.copilotDir);
+    const sidecarNodeVersion = backend.nodeVersion(nodeForSidecar);
+    if (missingCopilot.length) {
+      console.log(`${INFO} GitHub Copilot 不可用：缺少 ${missingCopilot.join(', ')}`);
+    } else if (!runtimeMod.nodeSupportsCopilot(sidecarNodeVersion)) {
+      console.log(`${INFO} GitHub Copilot 不可用：Node.js ${sidecarNodeVersion || '未知'} 过低，需要 20.19 / 22.12 及以上（重新运行安装脚本可自动安装）`);
+    } else {
+      console.log(`${OK} GitHub Copilot 可用（Copilot SDK sidecar，Node ${sidecarNodeVersion}）`);
+    }
   } catch (err) {
     report('运行时解析', false, err.message);
   }

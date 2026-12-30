@@ -6,6 +6,7 @@
 //! unhandled exception escaping the generator (the router turns it into the
 //! generic internal-error events).
 
+pub mod copilot;
 pub mod helpers;
 pub mod prompts;
 
@@ -342,6 +343,30 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
         messages = trim_history(&messages, max_history_messages);
         if messages.len() != before_trim {
             tracing::info!("[cid={}] stage=history_trim kept={}/{}", cid, messages.len(), before_trim);
+        }
+
+        if crate::services::copilot::is_copilot(&llm_config) {
+            let run = copilot::CopilotRun {
+                state: state.clone(),
+                system_prompt,
+                messages: messages.iter().filter(|m| m.get("role") != Some(&json!("system"))).cloned().collect(),
+                question_text: py_str(&question_message["content"]),
+                llm_config,
+                lang_name,
+                available_names,
+                cid: cid.clone(),
+                started,
+                max_rounds,
+                max_tool_calls,
+                max_query_seconds,
+                max_result_rows,
+                max_history_messages,
+            };
+            let mut inner = Box::pin(copilot::run(run));
+            while let Some(item) = inner.next().await {
+                yield item;
+            }
+            return;
         }
 
         let mut answer_parts: Vec<String> = Vec::new();
@@ -751,134 +776,23 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
                     return;
                 };
 
-                let sql_value = args.get("sql").cloned().unwrap_or_else(|| json!(""));
-                yield Ok(event("sql", vec![("content", sql_value.clone())]));
-                let sql = match &sql_value {
-                    Value::String(s) => s.clone(),
-                    v if !py_truthy(v) => String::new(),
-                    v => py_str(v),
+                yield Ok(event("sql", vec![("content", args.get("sql").cloned().unwrap_or_else(|| json!("")))]));
+                let tool_ctx = ToolCtx {
+                    state: &state,
+                    cid: &cid,
+                    available_names: &available_names,
+                    max_tool_calls,
+                    max_result_rows,
+                    lang_name,
                 };
-
-                let db_name = match args.get("database") {
-                    Some(v) if py_truthy(v) => py_str(v),
-                    _ => available_names[0].clone(),
-                };
-                if !available_names.contains(&db_name) {
-                    let tool_result = unknown_database(&db_name, &available_names);
-                    tracing::warn!("[cid={}] stage=tool_db unknown database '{}'", cid, db_name);
-                    yield Ok(error_event(tool_result.clone()));
-                    messages.push(tool_message(&tc_id, tool_result));
-                    continue;
+                let outcome = run_query_tool(&tool_ctx, &mut memo, &args, round).await;
+                for e in outcome.events {
+                    yield Ok(e);
                 }
-
-                if memo.executed >= max_tool_calls {
-                    tracing::warn!(
-                        "[cid={}] stage=budget_skip round={} executed={}/{}",
-                        cid, round + 1, memo.executed, max_tool_calls
-                    );
-                    yield Ok(error_event(budget_skip_error(max_tool_calls)));
-                    messages.push(tool_message(&tc_id, BUDGET_SKIP_TOOL.to_string()));
-                    continue;
+                messages.push(tool_message(&tc_id, outcome.result));
+                if let Some(notice) = outcome.notice {
+                    messages.push(Arc::new(json!({"role": "user", "content": notice})));
                 }
-
-                let fingerprint = format!("{db_name}\u{0}{}", sql_fingerprint(&sql));
-                let fp_nonblank = !py_strip(&fingerprint).is_empty();
-                let hit = if fp_nonblank { memo.lookup(&fingerprint) } else { None };
-                if let Some(hit) = hit {
-                    memo.duplicate_skips += 1;
-                    let replay = if !hit.payload.is_empty() {
-                        format!("\nCached result (reuse it, do not re-run):\n{}", hit.payload)
-                    } else if !hit.digest.is_empty() {
-                        format!(" Digest: {}", hit.digest)
-                    } else {
-                        String::new()
-                    };
-                    let tool_result = duplicate_tool_result(hit.step, &hit.outcome, &replay);
-                    tracing::info!(
-                        "[cid={}] stage=duplicate_skip round={} step={} skips={}",
-                        cid, round + 1, hit.step, memo.duplicate_skips
-                    );
-                    yield Ok(error_event(duplicate_error(hit.step, &hit.outcome)));
-                    messages.push(tool_message(&tc_id, tool_result));
-                    if memo.duplicate_skips >= 3 && !memo.dup_notice_sent {
-                        memo.dup_notice_sent = true;
-                        messages.push(Arc::new(json!({"role": "user", "content": DUPLICATE_NOTICE})));
-                        tracing::warn!("[cid={}] stage=duplicate_notice round={}", cid, round + 1);
-                    }
-                    continue;
-                }
-
-                let tool_result = match validate_sql(&sql) {
-                    Err(err) => {
-                        let tool_result = format!("SQL validation failed: {err}");
-                        tracing::warn!("[cid={}] stage=sql_validate rejected round={}", cid, round + 1);
-                        yield Ok(error_event(tool_result.clone()));
-                        if fp_nonblank {
-                            memo.record(&fingerprint, &db_name, &sql, &format!("REJECTED: {}", clip(&err, 80)), "", "");
-                        }
-                        tool_result
-                    }
-                    Ok(validated) => {
-                        let sql_start = Instant::now();
-                        memo.executed += 1;
-                        match execute_sql(&state, &db_name, &validated).await {
-                            Ok((columns, rows)) => {
-                                let total = rows.len();
-                                let preview = &rows[..total.min(max_result_rows)];
-                                let truncated = total > preview.len();
-                                let preview_json: Vec<Value> = preview
-                                    .iter()
-                                    .map(|r| Value::Array(r.iter().map(PgValue::to_py_json).collect()))
-                                    .collect();
-                                let mut payload = Map::new();
-                                payload.insert("columns".into(), json!(columns));
-                                payload.insert("rows".into(), Value::Array(preview_json.clone()));
-                                payload.insert("total_rows".into(), json!(total));
-                                if truncated {
-                                    payload.insert("note".into(), json!(truncated_note(preview.len(), total)));
-                                }
-                                let result_preview = dumps(&Value::Object(payload), pj::SPACED_UTF8);
-                                yield Ok(event(
-                                    "result",
-                                    vec![
-                                        ("columns", json!(columns)),
-                                        ("rows", Value::Array(preview_json)),
-                                        ("total_rows", json!(total)),
-                                    ],
-                                ));
-                                let tool_result = tool_reminder(lang_name, &result_preview);
-                                tracing::info!(
-                                    "[cid={}] stage=sql_exec db={} rows={} duration_ms={:.1} executed={}/{}",
-                                    cid, db_name, total, ms_since(sql_start), memo.executed, max_tool_calls
-                                );
-                                if fp_nonblank {
-                                    let str_rows: Vec<Vec<String>> = preview
-                                        .iter()
-                                        .take(2)
-                                        .map(|r| r.iter().take(6).map(PgValue::py_str).collect())
-                                        .collect();
-                                    let digest = rows_summary(&columns, &str_rows, total);
-                                    let keep = if py_len(&result_preview) <= 20000 { result_preview.as_str() } else { "" };
-                                    memo.record(&fingerprint, &db_name, &sql, &format!("{total} rows"), &digest, keep);
-                                }
-                                tool_result
-                            }
-                            Err(e) => {
-                                let tool_result = augment_sql_error(&format!("Query execution failed: {e}"));
-                                tracing::warn!(
-                                    "[cid={}] stage=sql_exec db={} failed duration_ms={:.1}: {}",
-                                    cid, db_name, ms_since(sql_start), e
-                                );
-                                yield Ok(error_event(tool_result.clone()));
-                                if fp_nonblank {
-                                    memo.record(&fingerprint, &db_name, &sql, &format!("FAILED: {}", clip(&e, 80)), "", "");
-                                }
-                                tool_result
-                            }
-                        }
-                    }
-                };
-                messages.push(tool_message(&tc_id, tool_result));
             }
         }
 
@@ -886,6 +800,155 @@ pub fn run_agent_stream(state: SharedState, req: AgentRequest) -> impl Stream<It
         yield Ok(error_event(max_rounds_error(max_rounds)));
         yield Ok(done_event("", total_llm_time, &messages, max_history_messages));
     }
+}
+
+/// Per-query context shared by the OpenAI-style loop and the Copilot agent.
+pub(crate) struct ToolCtx<'a> {
+    pub state: &'a AppState,
+    pub cid: &'a str,
+    pub available_names: &'a [String],
+    pub max_tool_calls: i64,
+    pub max_result_rows: usize,
+    pub lang_name: &'a str,
+}
+
+/// Result of one `query_database` call: SSE events to emit (after the `sql`
+/// event), the text returned to the model, and an optional follow-up notice.
+pub(crate) struct ToolOutcome {
+    pub events: Vec<Value>,
+    pub result: String,
+    pub notice: Option<&'static str>,
+}
+
+/// Validate, de-duplicate, budget-check and run one read-only query.
+pub(crate) async fn run_query_tool(
+    ctx: &ToolCtx<'_>,
+    memo: &mut RunMemo,
+    args: &Map<String, Value>,
+    round: i64,
+) -> ToolOutcome {
+    let (cid, max_tool_calls, max_result_rows) = (ctx.cid, ctx.max_tool_calls, ctx.max_result_rows);
+    let mut events = Vec::new();
+    let sql = match args.get("sql").cloned().unwrap_or_else(|| json!("")) {
+        Value::String(s) => s,
+        v if !py_truthy(&v) => String::new(),
+        v => py_str(&v),
+    };
+    let db_name = match args.get("database") {
+        Some(v) if py_truthy(v) => py_str(v),
+        _ => ctx.available_names[0].clone(),
+    };
+    if !ctx.available_names.contains(&db_name) {
+        let result = unknown_database(&db_name, ctx.available_names);
+        tracing::warn!("[cid={}] stage=tool_db unknown database '{}'", cid, db_name);
+        events.push(error_event(result.clone()));
+        return ToolOutcome { events, result, notice: None };
+    }
+
+    if memo.executed >= max_tool_calls {
+        tracing::warn!("[cid={}] stage=budget_skip round={} executed={}/{}", cid, round + 1, memo.executed, max_tool_calls);
+        events.push(error_event(budget_skip_error(max_tool_calls)));
+        return ToolOutcome { events, result: BUDGET_SKIP_TOOL.to_string(), notice: None };
+    }
+
+    let fingerprint = format!("{db_name}\u{0}{}", sql_fingerprint(&sql));
+    let fp_nonblank = !py_strip(&fingerprint).is_empty();
+    let hit = if fp_nonblank { memo.lookup(&fingerprint) } else { None };
+    if let Some(hit) = hit {
+        memo.duplicate_skips += 1;
+        let replay = if !hit.payload.is_empty() {
+            format!("\nCached result (reuse it, do not re-run):\n{}", hit.payload)
+        } else if !hit.digest.is_empty() {
+            format!(" Digest: {}", hit.digest)
+        } else {
+            String::new()
+        };
+        let result = duplicate_tool_result(hit.step, &hit.outcome, &replay);
+        tracing::info!(
+            "[cid={}] stage=duplicate_skip round={} step={} skips={}",
+            cid, round + 1, hit.step, memo.duplicate_skips
+        );
+        events.push(error_event(duplicate_error(hit.step, &hit.outcome)));
+        let mut notice = None;
+        if memo.duplicate_skips >= 3 && !memo.dup_notice_sent {
+            memo.dup_notice_sent = true;
+            notice = Some(DUPLICATE_NOTICE);
+            tracing::warn!("[cid={}] stage=duplicate_notice round={}", cid, round + 1);
+        }
+        return ToolOutcome { events, result, notice };
+    }
+
+    let result = match validate_sql(&sql) {
+        Err(err) => {
+            let result = format!("SQL validation failed: {err}");
+            tracing::warn!("[cid={}] stage=sql_validate rejected round={}", cid, round + 1);
+            events.push(error_event(result.clone()));
+            if fp_nonblank {
+                memo.record(&fingerprint, &db_name, &sql, &format!("REJECTED: {}", clip(&err, 80)), "", "");
+            }
+            result
+        }
+        Ok(validated) => {
+            let sql_start = Instant::now();
+            memo.executed += 1;
+            match execute_sql(ctx.state, &db_name, &validated).await {
+                Ok((columns, rows)) => {
+                    let total = rows.len();
+                    let preview = &rows[..total.min(max_result_rows)];
+                    let truncated = total > preview.len();
+                    let preview_json: Vec<Value> = preview
+                        .iter()
+                        .map(|r| Value::Array(r.iter().map(PgValue::to_py_json).collect()))
+                        .collect();
+                    let mut payload = Map::new();
+                    payload.insert("columns".into(), json!(columns));
+                    payload.insert("rows".into(), Value::Array(preview_json.clone()));
+                    payload.insert("total_rows".into(), json!(total));
+                    if truncated {
+                        payload.insert("note".into(), json!(truncated_note(preview.len(), total)));
+                    }
+                    let result_preview = dumps(&Value::Object(payload), pj::SPACED_UTF8);
+                    events.push(event(
+                        "result",
+                        vec![
+                            ("columns", json!(columns)),
+                            ("rows", Value::Array(preview_json)),
+                            ("total_rows", json!(total)),
+                        ],
+                    ));
+                    let result = tool_reminder(ctx.lang_name, &result_preview);
+                    tracing::info!(
+                        "[cid={}] stage=sql_exec db={} rows={} duration_ms={:.1} executed={}/{}",
+                        cid, db_name, total, ms_since(sql_start), memo.executed, max_tool_calls
+                    );
+                    if fp_nonblank {
+                        let str_rows: Vec<Vec<String>> = preview
+                            .iter()
+                            .take(2)
+                            .map(|r| r.iter().take(6).map(PgValue::py_str).collect())
+                            .collect();
+                        let digest = rows_summary(&columns, &str_rows, total);
+                        let keep = if py_len(&result_preview) <= 20000 { result_preview.as_str() } else { "" };
+                        memo.record(&fingerprint, &db_name, &sql, &format!("{total} rows"), &digest, keep);
+                    }
+                    result
+                }
+                Err(e) => {
+                    let result = augment_sql_error(&format!("Query execution failed: {e}"));
+                    tracing::warn!(
+                        "[cid={}] stage=sql_exec db={} failed duration_ms={:.1}: {}",
+                        cid, db_name, ms_since(sql_start), e
+                    );
+                    events.push(error_event(result.clone()));
+                    if fp_nonblank {
+                        memo.record(&fingerprint, &db_name, &sql, &format!("FAILED: {}", clip(&e, 80)), "", "");
+                    }
+                    result
+                }
+            }
+        }
+    };
+    ToolOutcome { events, result, notice: None }
 }
 
 fn tool_message(id: &Value, content: String) -> Arc<Value> {

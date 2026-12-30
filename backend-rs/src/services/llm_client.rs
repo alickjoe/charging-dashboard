@@ -12,6 +12,7 @@ use futures::{Stream, StreamExt};
 use serde_json::{Map, Value};
 
 use crate::json::{self, dumps};
+use crate::services::copilot;
 use crate::services::genaihub::GenaiHubState;
 use crate::services::genaihub::environments::{get_env, tls_verify};
 use crate::services::genaihub::errors::{GenaihubAuthError, HubError};
@@ -290,10 +291,64 @@ fn completion_reserve(payload: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// Split OpenAI-style `messages` into the Copilot `(system, prompt)` pair.
+fn copilot_prompt(body: &Value) -> (String, String) {
+    let mut system = Vec::new();
+    let mut turns: Vec<(String, String)> = Vec::new();
+    for m in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let content = m.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+        if role == "system" {
+            system.push(content);
+        } else {
+            turns.push((role.to_string(), content));
+        }
+    }
+    let prompt = match turns.as_slice() {
+        [(_, only)] => only.clone(),
+        _ => turns
+            .iter()
+            .map(|(r, c)| format!("{}:\n{c}", if r == "assistant" { "Assistant" } else { "User" }))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    };
+    (system.join("\n\n"), prompt)
+}
+
+/// Non-streaming Copilot call answered with an OpenAI-shaped body so every
+/// `send_chat` caller works unchanged.
+async fn copilot_chat(cfg: &Map<String, Value>, body: &Value) -> ChatResponse {
+    let (system, prompt) = copilot_prompt(body);
+    let result = match copilot::auth::access_token(cfg, copilot::auth::SHORT_CALL_SECS).await {
+        Ok(token) => copilot::sidecar::complete(&token, &model_of(cfg), &system, &prompt, 180).await,
+        Err(e) => Err(e),
+    };
+    let (status, payload) = match result {
+        Ok((content, usage)) => (
+            200,
+            serde_json::json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                "usage": usage,
+            }),
+        ),
+        Err(e) => {
+            let status = match e.code.as_str() {
+                "LOGIN_REQUIRED" | "AUTHENTICATION" => 401,
+                "AUTHORIZATION" | "POLICY" => 403,
+                "TIMEOUT" => 504,
+                _ => e.status.filter(|s| *s >= 400).unwrap_or(502),
+            };
+            (status, serde_json::json!({"error": {"message": e.user_message(), "code": e.code}}))
+        }
+    };
+    ChatResponse::read(status, Bytes::from(dumps(&payload, json::RESPONSE)), None)
+}
+
 /// POST a chat request. GenAI Hub only: a 401 drops the cached access token and
 /// retries once; a 400 about an unsupported `temperature` retries once without it;
 /// requests are paced by the configured quota tier and a 429 is retried after the
 /// gateway's suggested wait (§4.1–§4.2 of docs/specs/genaihub-quota-429.en.md).
+/// GitHub Copilot configs go through the Copilot SDK sidecar instead.
 pub async fn send_chat_ctx(
     hub: &GenaiHubState,
     client: &reqwest::Client,
@@ -301,6 +356,9 @@ pub async fn send_chat_ctx(
     body: &Value,
     ctx: &mut QuotaCtx,
 ) -> Result<ChatResponse, ChatError> {
+    if copilot::is_copilot(cfg) {
+        return Ok(copilot_chat(cfg, body).await);
+    }
     let genaihub = is_genaihub(cfg);
     let limits = if genaihub { tier_limits(cfg) } else { None };
     let quota_key = key_of(cfg);
@@ -478,6 +536,18 @@ mod tests {
 
     fn cfg(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn copilot_prompt_splits_system_and_turns() {
+        let single = json!({"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "Hi"}]});
+        assert_eq!(copilot_prompt(&single), ("S".to_string(), "Hi".to_string()));
+        let multi = json!({"messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "q2"},
+        ]});
+        assert_eq!(copilot_prompt(&multi).1, "User:\nq1\n\nAssistant:\na1\n\nUser:\nq2");
     }
 
     #[test]

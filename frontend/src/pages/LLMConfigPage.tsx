@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Row, Col, Modal, Form, Input, InputNumber, Switch, Button, Spin, Alert, Card, Space, Typography, Radio, Select, Tag, Checkbox } from 'antd';
-import { PlusOutlined, LoginOutlined } from '@ant-design/icons';
+import { PlusOutlined, LoginOutlined, GithubOutlined } from '@ant-design/icons';
 import {
   fetchLLMConfigs, createLLMConfig, updateLLMConfig, fetchAIQuerySettings, updateAIQuerySettings,
   fetchGenaihubEnvironments, fetchGenaihubModels, genaihubLogin, apiErrorMessage,
+  fetchCopilotInfo, fetchCopilotModels,
 } from '../api/llm';
 import type { AIQuerySettingsUpdate, AIQuerySettingsValues } from '../api/llm';
 import LLMConfigCard from '../components/LLMConfigCard';
-import type { GenaihubModel, GenaihubTier, LLMConfig, LLMConfigFormData } from '../types';
+import { CopilotLoginModal, copilotModelOptions } from '../components/CopilotLogin';
+import type { CopilotLoginResult } from '../components/CopilotLogin';
+import type { CopilotModel, GenaihubModel, GenaihubTier, LLMConfig, LLMConfigFormData } from '../types';
 
 // Mirrors backend-rs services/genaihub/rate_limiter.rs TIERS.
 const GENAIHUB_TIERS: { value: GenaihubTier; rpm: number; tpm: number }[] = [
@@ -58,6 +61,17 @@ export default function LLMConfigPage() {
   const watchedEnv = Form.useWatch('genaihub_env', form);
   const watchedModel = Form.useWatch('model', form);
   const isGenaihub = watchedProvider === 'genaihub';
+  const isCopilot = watchedProvider === 'github_copilot';
+  const [copilotLogin, setCopilotLogin] = useState<CopilotLoginResult | null>(null);
+  const [copilotModels, setCopilotModels] = useState<CopilotModel[]>([]);
+  const [copilotModelsError, setCopilotModelsError] = useState<string | null>(null);
+  const [copilotModalOpen, setCopilotModalOpen] = useState(false);
+
+  const { data: copilotInfo } = useQuery({
+    queryKey: ['copilot-info'],
+    queryFn: fetchCopilotInfo,
+    staleTime: Infinity,
+  });
 
   const { data: gaihEnvs } = useQuery({
     queryKey: ['genaihub-environments'],
@@ -109,9 +123,16 @@ export default function LLMConfigPage() {
     if (aiSettings) setGeneral(aiSettings.defaults);
   };
 
+  const resetCopilot = () => {
+    setCopilotLogin(null);
+    setCopilotModels([]);
+    setCopilotModelsError(null);
+  };
+
   const handleAdd = () => {
     setEditingConfig(null);
     setGaihModels([]);
+    resetCopilot();
     form.resetFields();
     form.setFieldsValue({
       temperature: 0.1, max_tokens: 4096, is_default: false, model: 'gpt-4o',
@@ -124,30 +145,55 @@ export default function LLMConfigPage() {
   const handleEdit = (cfg: LLMConfig) => {
     setEditingConfig(cfg);
     setGaihModels([]);
+    resetCopilot();
     form.resetFields();
     form.setFieldsValue({
       name: cfg.name,
-      api_base: cfg.provider === 'genaihub' ? '' : cfg.api_base,
+      api_base: cfg.provider === 'openai_compatible' ? cfg.api_base : '',
       api_key: '',
       model: cfg.model,
       temperature: cfg.temperature,
       max_tokens: cfg.max_tokens,
       is_default: cfg.is_default,
       provider: cfg.provider ?? 'openai_compatible',
-      genaihub_env: cfg.genaihub_env ?? 'qa',
-      auth_mode: cfg.auth_mode ?? 'device_browser',
+      genaihub_env: cfg.genaihub_env || 'qa',
+      auth_mode: cfg.auth_mode || 'device_browser',
       aad_username: cfg.aad_username ?? '',
       aad_password: '',
       aad_totp_secret: '',
       clear_totp_secret: false,
-      genaihub_tier: cfg.genaihub_tier ?? 'DEFAULT',
+      genaihub_tier: cfg.genaihub_tier || 'DEFAULT',
     });
     setModalOpen(true);
     if (cfg.provider === 'genaihub') {
       // Uses the existing login only — never starts a browser.
       fetchGenaihubModels(cfg.id).then(setGaihModels).catch(() => undefined);
     }
+    if (cfg.provider === 'github_copilot' && cfg.github_login) {
+      fetchCopilotModels(cfg.id)
+        .then(setCopilotModels)
+        .catch((err) => setCopilotModelsError(apiErrorMessage(err, t('llm.copilot.modelsFail'))));
+    }
   };
+
+  const handleCopilotReady = useCallback((res: CopilotLoginResult) => {
+    setCopilotModalOpen(false);
+    setCopilotLogin(res);
+    setCopilotModels(res.models);
+    setCopilotModelsError(res.models_error);
+    if (res.models_error) {
+      toast.error(res.models_error, 10);
+    } else {
+      toast.success(t('llm.copilot.loginOk', { login: res.login, count: res.models.length }), 5);
+    }
+    const usable = res.models.filter((m) => m.supports_tools && (!m.policy_state || m.policy_state === 'enabled'));
+    if (usable.length && !usable.some((m) => m.id === form.getFieldValue('model'))) {
+      form.setFieldsValue({ model: usable[0].id });
+    }
+    if (!form.getFieldValue('name')) {
+      form.setFieldsValue({ name: `GitHub Copilot (${res.login})` });
+    }
+  }, [form, t, toast]);
 
   const handleGenaihubLogin = async () => {
     try {
@@ -183,13 +229,24 @@ export default function LLMConfigPage() {
       const values = await form.validateFields();
       setSaving(true);
       const payload: Partial<LLMConfigFormData> = { ...values };
+      const genaihubKeys = ['genaihub_env', 'auth_mode', 'aad_username', 'aad_password', 'aad_totp_secret', 'clear_totp_secret', 'genaihub_tier'] as const;
       if (payload.provider === 'genaihub') {
         delete payload.api_base;
         delete payload.api_key;
         if (!payload.aad_password) delete payload.aad_password;
         if (!payload.aad_totp_secret) delete payload.aad_totp_secret;
+      } else if (payload.provider === 'github_copilot') {
+        delete payload.api_base;
+        delete payload.api_key;
+        for (const k of genaihubKeys) delete payload[k];
+        if (copilotLogin) {
+          payload.copilot_login_id = copilotLogin.login_id;
+        } else if (!(editingConfig?.provider === 'github_copilot' && editingConfig.github_login)) {
+          toast.error(t('llm.copilot.loginFirst'));
+          return;
+        }
       } else {
-        for (const k of ['genaihub_env', 'auth_mode', 'aad_username', 'aad_password', 'aad_totp_secret', 'clear_totp_secret', 'genaihub_tier'] as const) {
+        for (const k of genaihubKeys) {
           delete payload[k];
         }
         if (editingConfig && !payload.api_key) delete payload.api_key;
@@ -421,6 +478,9 @@ export default function LLMConfigPage() {
               options={[
                 { value: 'openai_compatible', label: t('llm.genaihub.providerOpenai') },
                 { value: 'genaihub', label: t('llm.genaihub.providerGenaihub') },
+                ...(copilotInfo?.available || editingConfig?.provider === 'github_copilot'
+                  ? [{ value: 'github_copilot', label: t('llm.copilot.provider') }]
+                  : []),
               ]}
               onChange={() => setGaihModels([])}
             />
@@ -428,7 +488,45 @@ export default function LLMConfigPage() {
           <Form.Item name="name" label={t('llm.name')} rules={[{ required: true, message: t('validation.nameRequired') }]}>
             <Input placeholder={t('llm.namePlaceholder')} />
           </Form.Item>
-          {!isGenaihub ? (
+          {isCopilot ? (
+            <>
+              <Form.Item label={t('llm.copilot.account')} extra={t('llm.copilot.accountHint')}>
+                <Space wrap>
+                  {copilotLogin?.login || (editingConfig?.provider === 'github_copilot' && editingConfig.github_login) ? (
+                    <Tag icon={<GithubOutlined />} color="green">
+                      {copilotLogin?.login || editingConfig?.github_login}
+                    </Tag>
+                  ) : (
+                    <Tag>{t('llm.copilot.notSignedIn')}</Tag>
+                  )}
+                  <Button icon={<GithubOutlined />} onClick={() => setCopilotModalOpen(true)}>
+                    {copilotLogin || editingConfig?.github_login ? t('llm.copilot.switchAccount') : t('llm.copilot.signIn')}
+                  </Button>
+                </Space>
+              </Form.Item>
+              {copilotModelsError ? (
+                <Alert type="warning" showIcon style={{ marginBottom: 16 }} message={copilotModelsError} />
+              ) : null}
+              <Form.Item
+                name="model"
+                label={t('llm.model')}
+                extra={copilotModels.length ? t('llm.copilot.modelCount', { count: copilotModels.length }) : t('llm.copilot.modelHint')}
+                rules={[{ required: true, message: t('llm.copilot.modelRequired') }]}
+              >
+                <Select
+                  showSearch
+                  options={copilotModelOptions(copilotModels, t)}
+                  placeholder={t('llm.copilot.modelHint')}
+                  filterOption={(input, option) => {
+                    const search = option && 'search' in option ? String(option.search ?? '') : '';
+                    return search.includes(input.trim().toLowerCase());
+                  }}
+                  notFoundContent={t('llm.copilot.modelHint')}
+                  popupMatchSelectWidth
+                />
+              </Form.Item>
+            </>
+          ) : !isGenaihub ? (
             <>
               <Form.Item name="api_base" label={t('llm.apiBase')} rules={[{ required: true, message: t('validation.apiBaseRequired') }]}>
                 <Input placeholder={t('llm.apiBasePlaceholder')} />
@@ -551,17 +649,26 @@ export default function LLMConfigPage() {
               ) : null}
             </>
           )}
-          <Form.Item name="temperature" label={t('llm.temperature')}>
-            <InputNumber min={0} max={2} step={0.1} style={{ width: '100%' }} />
-          </Form.Item>
-          <Form.Item name="max_tokens" label={t('llm.maxTokens')}>
-            <InputNumber min={1} max={32768} style={{ width: '100%' }} />
-          </Form.Item>
+          {isCopilot ? null : (
+            <>
+              <Form.Item name="temperature" label={t('llm.temperature')}>
+                <InputNumber min={0} max={2} step={0.1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item name="max_tokens" label={t('llm.maxTokens')}>
+                <InputNumber min={1} max={32768} style={{ width: '100%' }} />
+              </Form.Item>
+            </>
+          )}
           <Form.Item name="is_default" label={t('llm.setDefault')} valuePropName="checked">
             <Switch />
           </Form.Item>
         </Form>
       </Modal>
+      <CopilotLoginModal
+        open={copilotModalOpen}
+        onCancel={() => setCopilotModalOpen(false)}
+        onReady={handleCopilotReady}
+      />
     </div>
   );
 }

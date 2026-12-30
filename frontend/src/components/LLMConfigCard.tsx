@@ -3,6 +3,7 @@ import {
   CheckCircleOutlined,
   EditOutlined,
   DeleteOutlined,
+  GithubOutlined,
   LoginOutlined,
   LogoutOutlined,
 } from '@ant-design/icons';
@@ -14,15 +15,76 @@ import {
   genaihubLogin,
   genaihubLogout,
   apiErrorMessage,
+  copilotLogout,
+  updateLLMConfig,
 } from '../api/llm';
 import type { LLMConfig } from '../types';
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useToast } from './Toast';
+import { CopilotLoginModal } from './CopilotLogin';
+import type { CopilotLoginResult } from './CopilotLogin';
 
 interface LLMConfigCardProps {
   config: LLMConfig;
   onEdit: (config: LLMConfig) => void;
+}
+
+function CopilotStatusRow({ config }: { config: LLMConfig }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ['llm-configs'] });
+
+  const handleReady = useCallback(async (res: CopilotLoginResult) => {
+    setLoginOpen(false);
+    try {
+      await updateLLMConfig(config.id, { copilot_login_id: res.login_id });
+      toast.success(t('llm.copilot.loginOk', { login: res.login, count: res.models.length }), 5);
+      if (res.models_error) toast.error(res.models_error, 10);
+    } catch (err: any) {
+      toast.error(apiErrorMessage(err, t('llm.copilot.loginFail')), 8);
+    } finally {
+      queryClient.invalidateQueries({ queryKey: ['llm-configs'] });
+    }
+  }, [config.id, queryClient, t, toast]);
+
+  const handleLogout = async () => {
+    setBusy(true);
+    try {
+      await copilotLogout(config.id);
+      toast.success(t('llm.copilot.loggedOut'));
+    } catch (err: any) {
+      toast.error(apiErrorMessage(err, t('msg.operationFail')));
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+
+  return (
+    <>
+      <div>
+        <strong>{t('llm.copilot.account')}: </strong>
+        {config.github_login ? (
+          <Tag icon={<GithubOutlined />} color="green">{config.github_login}</Tag>
+        ) : (
+          <Tag>{t('llm.copilot.notSignedIn')}</Tag>
+        )}
+      </div>
+      <Space wrap>
+        <Button size="small" icon={<LoginOutlined />} onClick={() => setLoginOpen(true)}>
+          {config.github_login ? t('llm.genaihub.relogin') : t('llm.copilot.signIn')}
+        </Button>
+        <Button size="small" icon={<LogoutOutlined />} loading={busy} onClick={handleLogout} disabled={!config.github_login}>
+          {t('llm.genaihub.logout')}
+        </Button>
+      </Space>
+      <CopilotLoginModal open={loginOpen} onCancel={() => setLoginOpen(false)} onReady={handleReady} />
+    </>
+  );
 }
 
 function GenaihubStatusRow({ config }: { config: LLMConfig }) {
@@ -111,6 +173,9 @@ export default function LLMConfigCard({ config, onEdit }: LLMConfigCardProps) {
   const { t } = useTranslation();
   const toast = useToast();
   const isGenaihub = config.provider === 'genaihub';
+  const isCopilot = config.provider === 'github_copilot';
+  // Managed providers report a detailed message on test success/failure.
+  const detailed = isGenaihub || isCopilot;
 
   const handleTest = async () => {
     setTesting(true);
@@ -118,13 +183,13 @@ export default function LLMConfigCard({ config, onEdit }: LLMConfigCardProps) {
       const result = await testLLMConfig(config.id);
       if (result.status === 'ok') {
         toast.success(
-          isGenaihub
+          detailed
             ? `${t('msg.testSuccess', { ms: result.latency_ms })} — ${result.message}`
             : t('msg.testSuccess', { ms: result.latency_ms }),
-          isGenaihub ? 8 : 5,
+          detailed ? 8 : 5,
         );
       } else {
-        toast.error(isGenaihub ? `${t('msg.testFail')}: ${result.message}` : t('msg.testFail'), isGenaihub ? 10 : 5);
+        toast.error(detailed ? `${t('msg.testFail')}: ${result.message}` : t('msg.testFail'), detailed ? 10 : 5);
       }
     } catch (err: any) {
       toast.error(apiErrorMessage(err, t('msg.testFail')), 5);
@@ -150,13 +215,14 @@ export default function LLMConfigCard({ config, onEdit }: LLMConfigCardProps) {
       extra={
         <Space size={4}>
           {isGenaihub ? <Tag color="geekblue">GenAI Hub</Tag> : null}
+          {isCopilot ? <Tag icon={<GithubOutlined />}>GitHub Copilot</Tag> : null}
           {config.is_default ? <Tag color="blue">{t('llm.default')}</Tag> : null}
         </Space>
       }
       style={{ width: '100%' }}
     >
       <Space direction="vertical" style={{ width: '100%' }}>
-        {isGenaihub ? (
+        {isCopilot ? null : isGenaihub ? (
           <div>
             <strong>{t('llm.genaihub.env')}: </strong>
             <span style={{ wordBreak: 'break-all' }}>
@@ -181,6 +247,7 @@ export default function LLMConfigCard({ config, onEdit }: LLMConfigCardProps) {
           {config.model}
         </div>
         {isGenaihub ? <GenaihubStatusRow config={config} /> : null}
+        {isCopilot ? <CopilotStatusRow config={config} /> : null}
         <Space wrap style={{ marginTop: 8 }}>
           <Button
             icon={<EditOutlined />}

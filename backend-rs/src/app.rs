@@ -22,6 +22,7 @@ pub struct AppState {
     pub pools: pg::Pools,
     pub tunnels: tunnel::TunnelManager,
     pub genaihub: services::genaihub::GenaiHubState,
+    pub copilot: services::copilot::CopilotState,
     /// Fire-and-forget persistence tasks (e.g. SSE conversation saves).
     pub background: Mutex<JoinSet<()>>,
 }
@@ -35,6 +36,7 @@ impl AppState {
             pools: pg::Pools::new(tunnels.clone()),
             tunnels,
             genaihub: services::genaihub::GenaiHubState::default(),
+            copilot: services::copilot::CopilotState::default(),
             background: Mutex::new(JoinSet::new()),
         })
     }

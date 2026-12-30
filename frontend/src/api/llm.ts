@@ -1,5 +1,8 @@
 import api from './client';
 import type {
+  CopilotLoginStart,
+  CopilotLoginStatus,
+  CopilotModel,
   GenaihubAuthMode,
   GenaihubEnvironment,
   GenaihubEnvKey,
@@ -73,6 +76,41 @@ export async function fetchGenaihubModels(configId: number): Promise<GenaihubMod
 
 export async function genaihubLogout(configId: number): Promise<void> {
   await api.post(`/llm-configs/${configId}/genaihub/logout`);
+}
+
+// ─── GitHub Copilot (GitHub device flow + Copilot SDK) ─────────────
+
+/** `available: false` (or a 404 from an older backend) hides the provider. */
+export async function fetchCopilotInfo(): Promise<{ available: boolean }> {
+  try {
+    const { data } = await api.get<{ available: boolean }>('/github-copilot/info');
+    return data;
+  } catch {
+    return { available: false };
+  }
+}
+
+export async function startCopilotLogin(): Promise<CopilotLoginStart> {
+  const { data } = await api.post<CopilotLoginStart>('/github-copilot/login');
+  return data;
+}
+
+export async function fetchCopilotLoginStatus(loginId: string): Promise<CopilotLoginStatus> {
+  const { data } = await api.get<CopilotLoginStatus>(`/github-copilot/login/${loginId}`);
+  return data;
+}
+
+export async function cancelCopilotLogin(loginId: string): Promise<void> {
+  await api.delete(`/github-copilot/login/${loginId}`);
+}
+
+export async function fetchCopilotModels(configId: number): Promise<CopilotModel[]> {
+  const { data } = await api.get<CopilotModel[]>(`/llm-configs/${configId}/github-copilot/models`, { timeout: 120000 });
+  return data;
+}
+
+export async function copilotLogout(configId: number): Promise<void> {
+  await api.post(`/llm-configs/${configId}/github-copilot/logout`);
 }
 
 /** Error text from an axios error; GenAI Hub auth errors carry `{code, message}`. */

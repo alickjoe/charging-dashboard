@@ -77,6 +77,33 @@ function missingSidecarFiles(sidecarDir) {
     .filter((p) => !fs.existsSync(p));
 }
 
+// GitHub Copilot sidecar (bridge.mjs + @microsoft/copilot-sdk), next to the
+// browser sign-in sidecar; AIDBQUERY_COPILOT_SIDECAR (path to bridge.mjs) wins.
+const COPILOT_FILES = [
+  'bridge.mjs',
+  path.join('node_modules', '@microsoft', 'copilot-sdk', 'package.json'),
+  path.join('node_modules', '@microsoft', 'copilot-sdk-win32-x64', 'prebuilds', 'win32-x64', 'runtime.node'),
+];
+
+function copilotDirFor(backendExe) {
+  if (process.env.AIDBQUERY_COPILOT_SIDECAR) {
+    return path.dirname(path.resolve(process.env.AIDBQUERY_COPILOT_SIDECAR));
+  }
+  return path.join(path.dirname(backendExe), 'sidecar', 'copilot');
+}
+
+function missingCopilotFiles(copilotDir) {
+  return COPILOT_FILES
+    .map((rel) => path.join(copilotDir, rel))
+    .filter((p) => !fs.existsSync(p));
+}
+
+// The Copilot SDK requires Node ^20.19.0 || >=22.12.0.
+function nodeSupportsCopilot(version) {
+  const [major, minor] = String(version).replace(/^v/, '').split('.').map(Number);
+  return (major === 20 && minor >= 19) || (major === 22 && minor >= 12) || major > 22;
+}
+
 function resolveRuntime() {
   // The backend override is enough to skip the runtime package: Electron then
   // falls back to the devDependency binary unless AIDB_ELECTRON is set.
@@ -103,7 +130,7 @@ function resolveRuntime() {
     );
   }
 
-  return { runtimeDir, backendExe, electronExe, sidecarDir: sidecarDirFor(backendExe) };
+  return { runtimeDir, backendExe, electronExe, sidecarDir: sidecarDirFor(backendExe), copilotDir: copilotDirFor(backendExe) };
 }
 
 module.exports = {
@@ -114,4 +141,7 @@ module.exports = {
   devElectronPath,
   sidecarDirFor,
   missingSidecarFiles,
+  copilotDirFor,
+  missingCopilotFiles,
+  nodeSupportsCopilot,
 };
